@@ -1,0 +1,22 @@
+include(FetchContent)
+FetchContent_Declare(
+  googletest
+  GIT_REPOSITORY https://github.com/google/googletest.git
+  GIT_TAG        v1.15.2
+)
+set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(googletest)
+
+add_executable(unit_tests
+    unit/test_text_protocol.cpp
+    unit/test_storage_engine.cpp
+    unit/test_request_handler.cpp
+)
+target_link_libraries(unit_tests PRIVATE kvcore GTest::gtest_main)
+add_test(NAME unit_tests COMMAND unit_tests)
+
+add_executable(integration_tests
+    integration/test_server.cpp
+)
+target_link_libraries(integration_tests PRIVATE kvcore GTest::gtest_main)
+add_test(NAME integration_tests COMMAND integration_tests)
