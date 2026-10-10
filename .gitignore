@@ -1,0 +1,27 @@
+# Build directories
+build/
+bin/
+*.o
+*.a
+*.so
+
+# Executables
+server
+client
+test_server
+benchmark
+kv_server
+kv_client
+kv_benchmark
+unit_tests
+integration_tests
+
+# Data & logs
+data/
+*.log
+
+# IDE & Editor files
+.vscode/
+.idea/
+*.swp
+*~
