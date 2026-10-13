@@ -3,8 +3,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
+
+#include "network/binary_protocol.hpp"
 
 namespace kv {
 namespace network {
@@ -42,6 +46,7 @@ private:
 // Writes all of `data` to `fd`, retrying on partial writes and EINTR.
 // Never raises SIGPIPE (uses MSG_NOSIGNAL). Returns false on any socket error.
 bool send_all(int fd, std::string_view data);
+bool send_all(int fd, std::span<const std::uint8_t> data);
 
 // Splits a TCP byte stream into '\n'-terminated lines.
 //
@@ -62,11 +67,42 @@ public:
     // Blocks until a full line is available or the stream ends.
     Status next_line(int fd, std::string& out);
 
+    // Pre-loads bytes already read during protocol sniffing.
+    void append_initial_bytes(std::string_view bytes);
+
 private:
     std::size_t max_line_bytes_;
     std::string buf_;
     std::size_t start_ = 0;  // Offset of the first unconsumed byte in buf_.
     std::size_t scan_ = 0;   // Bytes in [start_, scan_) are known to contain no '\n'.
+};
+
+// Buffers TCP byte stream and decodes length-prefixed Binary packets.
+class BinaryFramer {
+public:
+    enum class Status {
+        Ok,
+        Closed,
+        Error,
+        ProtocolError
+    };
+
+    explicit BinaryFramer(std::size_t max_buffer_size = 17 * 1024 * 1024)
+        : max_buffer_size_(max_buffer_size) {}
+
+    // Blocks until a complete BinaryRequest is available or stream terminates.
+    Status next_request(int fd, BinaryRequest& out, std::string& error_msg);
+
+    // Blocks until a complete BinaryResponse is available or stream terminates.
+    Status next_response(int fd, BinaryResponse& out, std::string& error_msg);
+
+    // Pre-loads bytes already read during protocol sniffing.
+    void append_initial_bytes(std::span<const std::uint8_t> bytes);
+
+private:
+    std::size_t max_buffer_size_;
+    std::vector<std::uint8_t> buf_;
+    std::size_t start_ = 0;
 };
 
 // Opens a TCP connection to host:port (host may be a name or an IPv4/IPv6 literal).

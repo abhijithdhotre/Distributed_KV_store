@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "network/binary_protocol.hpp"
 #include "network/socket_io.hpp"
 
 namespace {
@@ -17,6 +18,7 @@ namespace {
 struct BenchmarkConfig {
     std::string host = "127.0.0.1";
     std::uint16_t port = 9000;
+    std::string protocol = "binary";
     std::size_t clients = 8;
     std::size_t requests = 100000;
     int read_ratio = 80;  // 80% GET, 20% SET
@@ -29,6 +31,7 @@ void print_usage(const char* prog) {
               << "Options:\n"
               << "  --host <ip>        Server host address (default: 127.0.0.1)\n"
               << "  --port <port>      Server port (default: 9000)\n"
+              << "  --protocol <p>     Protocol to test: binary or text (default: binary)\n"
               << "  --clients <n>      Number of concurrent client connections (default: 8)\n"
               << "  --requests <n>     Total number of requests across all clients (default: 100000)\n"
               << "  --read-ratio <pct> Read percentage (0-100, default: 80)\n"
@@ -56,6 +59,12 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             config.port = *p;
+        } else if (arg == "--protocol" && i + 1 < argc) {
+            config.protocol = argv[++i];
+            if (config.protocol != "binary" && config.protocol != "text") {
+                std::cerr << "Invalid protocol: " << config.protocol << " (use binary or text)\n";
+                return 1;
+            }
         } else if (arg == "--clients" && i + 1 < argc) {
             config.clients = std::stoul(argv[++i]);
         } else if (arg == "--requests" && i + 1 < argc) {
@@ -79,9 +88,10 @@ int main(int argc, char* argv[]) {
     }
 
     std::cout << "========================================\n"
-              << "Distributed KV Store Benchmark (Phase 1)\n"
+              << "Distributed KV Store Benchmark (Phase 2)\n"
               << "========================================\n"
               << "Target:      " << config.host << ":" << config.port << "\n"
+              << "Protocol:    " << config.protocol << "\n"
               << "Clients:     " << config.clients << "\n"
               << "Requests:    " << config.requests << "\n"
               << "Read Ratio:  " << config.read_ratio << "%\n"
@@ -90,20 +100,43 @@ int main(int argc, char* argv[]) {
               << "----------------------------------------\n";
 
     // Pre-populate keyspace so GET requests find data
-    std::cout << "Pre-populating " << config.keys << " keys..." << std::flush;
+    std::cout << "Pre-populating " << config.keys << " keys (" << config.protocol << ")..." << std::flush;
     try {
         auto init_sock = kv::network::connect_tcp(config.host, config.port);
-        kv::network::LineReader init_reader(64 * 1024);
         std::string dummy_val(config.value_size, 'x');
-        std::string resp;
 
-        for (std::size_t i = 0; i < config.keys; ++i) {
-            std::string cmd = "SET key_" + std::to_string(i) + " " + dummy_val + "\n";
-            if (!kv::network::send_all(init_sock.get(), cmd)) {
-                throw std::runtime_error("Failed to send during pre-population");
+        if (config.protocol == "binary") {
+            kv::network::BinaryFramer framer;
+            kv::network::BinaryResponse resp;
+            std::string err_msg;
+
+            for (std::size_t i = 0; i < config.keys; ++i) {
+                kv::network::BinaryRequest req;
+                req.opcode = kv::network::Opcode::Set;
+                req.request_id = static_cast<std::uint32_t>(i + 1);
+                req.key = "key_" + std::to_string(i);
+                req.value = dummy_val;
+
+                auto bytes = kv::network::encode_request(req);
+                if (!kv::network::send_all(init_sock.get(), bytes)) {
+                    throw std::runtime_error("Failed to send during binary pre-population");
+                }
+                if (framer.next_response(init_sock.get(), resp, err_msg) != kv::network::BinaryFramer::Status::Ok) {
+                    throw std::runtime_error("Failed to read response during binary pre-population: " + err_msg);
+                }
             }
-            if (init_reader.next_line(init_sock.get(), resp) != kv::network::LineReader::Status::Line) {
-                throw std::runtime_error("Failed to read response during pre-population");
+        } else {
+            kv::network::LineReader init_reader(64 * 1024);
+            std::string resp;
+
+            for (std::size_t i = 0; i < config.keys; ++i) {
+                std::string cmd = "SET key_" + std::to_string(i) + " " + dummy_val + "\n";
+                if (!kv::network::send_all(init_sock.get(), cmd)) {
+                    throw std::runtime_error("Failed to send during text pre-population");
+                }
+                if (init_reader.next_line(init_sock.get(), resp) != kv::network::LineReader::Status::Line) {
+                    throw std::runtime_error("Failed to read response during text pre-population");
+                }
             }
         }
         std::cout << " Done.\n";
@@ -131,9 +164,6 @@ int main(int argc, char* argv[]) {
         workers.emplace_back([&, client_id]() {
             try {
                 auto sock = kv::network::connect_tcp(config.host, config.port);
-                kv::network::LineReader reader(64 * 1024);
-                std::string resp;
-
                 std::mt19937_64 rng(1337 + client_id);
                 std::uniform_int_distribution<std::size_t> key_dist(0, config.keys - 1);
                 std::uniform_int_distribution<int> op_dist(1, 100);
@@ -141,47 +171,94 @@ int main(int argc, char* argv[]) {
                 auto& latencies = thread_latencies[client_id];
                 latencies.reserve(reqs_per_client);
 
-                for (std::size_t r = 0; r < reqs_per_client; ++r) {
-                    std::size_t key_idx = key_dist(rng);
-                    std::string key = "key_" + std::to_string(key_idx);
-                    bool is_read = (op_dist(rng) <= config.read_ratio);
+                if (config.protocol == "binary") {
+                    kv::network::BinaryFramer framer;
+                    kv::network::BinaryResponse resp;
+                    std::string err_msg;
 
-                    std::string cmd;
-                    if (is_read) {
-                        cmd = "GET " + key + "\n";
-                    } else {
-                        cmd = "SET " + key + " " + test_val + "\n";
-                    }
+                    for (std::size_t r = 0; r < reqs_per_client; ++r) {
+                        std::size_t key_idx = key_dist(rng);
+                        std::string key = "key_" + std::to_string(key_idx);
+                        bool is_read = (op_dist(rng) <= config.read_ratio);
 
-                    auto req_start = std::chrono::steady_clock::now();
-                    if (!kv::network::send_all(sock.get(), cmd)) {
-                        error_ops.fetch_add(1, std::memory_order_relaxed);
-                        break;
-                    }
-
-                    if (reader.next_line(sock.get(), resp) != kv::network::LineReader::Status::Line) {
-                        error_ops.fetch_add(1, std::memory_order_relaxed);
-                        break;
-                    }
-                    auto req_end = std::chrono::steady_clock::now();
-
-                    // Validation
-                    if (is_read) {
-                        if (resp == "NOT_FOUND" || resp.rfind("ERROR:", 0) == 0) {
-                            error_ops.fetch_add(1, std::memory_order_relaxed);
+                        kv::network::BinaryRequest req;
+                        req.request_id = static_cast<std::uint32_t>(r + 1);
+                        if (is_read) {
+                            req.opcode = kv::network::Opcode::Get;
+                            req.key = std::move(key);
                         } else {
-                            successful_ops.fetch_add(1, std::memory_order_relaxed);
+                            req.opcode = kv::network::Opcode::Set;
+                            req.key = std::move(key);
+                            req.value = test_val;
                         }
-                    } else {
-                        if (resp == "OK") {
+
+                        auto req_start = std::chrono::steady_clock::now();
+                        auto bytes = kv::network::encode_request(req);
+                        if (!kv::network::send_all(sock.get(), bytes)) {
+                            error_ops.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+
+                        if (framer.next_response(sock.get(), resp, err_msg) != kv::network::BinaryFramer::Status::Ok) {
+                            error_ops.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                        auto req_end = std::chrono::steady_clock::now();
+
+                        if (resp.status == kv::network::StatusCode::Ok) {
                             successful_ops.fetch_add(1, std::memory_order_relaxed);
                         } else {
                             error_ops.fetch_add(1, std::memory_order_relaxed);
                         }
-                    }
 
-                    double micros = std::chrono::duration<double, std::micro>(req_end - req_start).count();
-                    latencies.push_back(micros);
+                        double micros = std::chrono::duration<double, std::micro>(req_end - req_start).count();
+                        latencies.push_back(micros);
+                    }
+                } else {
+                    kv::network::LineReader reader(64 * 1024);
+                    std::string resp;
+
+                    for (std::size_t r = 0; r < reqs_per_client; ++r) {
+                        std::size_t key_idx = key_dist(rng);
+                        std::string key = "key_" + std::to_string(key_idx);
+                        bool is_read = (op_dist(rng) <= config.read_ratio);
+
+                        std::string cmd;
+                        if (is_read) {
+                            cmd = "GET " + key + "\n";
+                        } else {
+                            cmd = "SET " + key + " " + test_val + "\n";
+                        }
+
+                        auto req_start = std::chrono::steady_clock::now();
+                        if (!kv::network::send_all(sock.get(), cmd)) {
+                            error_ops.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+
+                        if (reader.next_line(sock.get(), resp) != kv::network::LineReader::Status::Line) {
+                            error_ops.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                        auto req_end = std::chrono::steady_clock::now();
+
+                        if (is_read) {
+                            if (resp == "NOT_FOUND" || resp.rfind("ERROR:", 0) == 0) {
+                                error_ops.fetch_add(1, std::memory_order_relaxed);
+                            } else {
+                                successful_ops.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        } else {
+                            if (resp == "OK") {
+                                successful_ops.fetch_add(1, std::memory_order_relaxed);
+                            } else {
+                                error_ops.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+
+                        double micros = std::chrono::duration<double, std::micro>(req_end - req_start).count();
+                        latencies.push_back(micros);
+                    }
                 }
             } catch (...) {
                 error_ops.fetch_add(1, std::memory_order_relaxed);
@@ -222,7 +299,7 @@ int main(int argc, char* argv[]) {
     };
 
     std::cout << "\n========================================\n"
-              << "Results\n"
+              << "Results (" << config.protocol << ")\n"
               << "========================================\n"
               << "Total time:        " << std::fixed << std::setprecision(4) << total_seconds << " s\n"
               << "Successful ops:    " << successful_ops.load() << "\n"

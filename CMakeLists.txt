@@ -26,6 +26,7 @@ find_package(Threads REQUIRED)
 add_library(kvcore STATIC
     src/storage/storage_engine.cpp
     src/network/text_protocol.cpp
+    src/network/binary_protocol.cpp
     src/network/socket_io.cpp
     src/server/request_handler.cpp
     src/network/server.cpp
