@@ -13,6 +13,7 @@
 #include <system_error>
 #include <utility>
 
+#include "network/binary_protocol.hpp"
 #include "network/socket_io.hpp"
 #include "network/text_protocol.hpp"
 
@@ -168,40 +169,120 @@ void Server::accept_loop() {
 }
 
 void Server::serve_connection(int fd) {
-    LineReader reader(config_.max_line_bytes);
-    std::string line;
+    // Autodetect protocol (Option A):
+    // Read first 2 bytes to distinguish binary (0x4B56) from text protocol.
+    std::vector<std::uint8_t> initial_bytes;
+    while (initial_bytes.size() < 2) {
+        char ch;
+        ssize_t n = ::recv(fd, &ch, 1, 0);
+        if (n == 0) return;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        initial_bytes.push_back(static_cast<std::uint8_t>(ch));
+    }
 
-    while (true) {
-        LineReader::Status status = reader.next_line(fd, line);
-        if (status == LineReader::Status::Closed || status == LineReader::Status::Error) {
-            break;
-        }
-        if (status == LineReader::Status::TooLong) {
-            send_all(fd, "ERROR: Line too long\n");
-            break;
-        }
-        if (status == LineReader::Status::Line) {
-            auto parse_res = parse_text_command(line);
-            if (!parse_res.has_value()) {
-                continue;  // Blank line: ignore
+    bool is_binary = (initial_bytes[0] == 0x4B && initial_bytes[1] == 0x56);
+
+    if (is_binary) {
+        BinaryFramer framer;
+        framer.append_initial_bytes(initial_bytes);
+        BinaryRequest req;
+        std::string err_msg;
+
+        while (true) {
+            auto status = framer.next_request(fd, req, err_msg);
+            if (status == BinaryFramer::Status::Closed || status == BinaryFramer::Status::Error) {
+                break;
             }
+            if (status == BinaryFramer::Status::ProtocolError) {
+                BinaryResponse resp;
+                resp.status = StatusCode::Error;
+                resp.request_id = 0;
+                resp.payload = err_msg;
+                auto bytes = encode_response(resp);
+                send_all(fd, bytes);
+                break;
+            }
+            if (status == BinaryFramer::Status::Ok) {
+                Command cmd;
+                switch (req.opcode) {
+                    case Opcode::Set: cmd.type = CommandType::Set; break;
+                    case Opcode::Get: cmd.type = CommandType::Get; break;
+                    case Opcode::Delete: cmd.type = CommandType::Delete; break;
+                }
+                cmd.key = std::move(req.key);
+                cmd.value = std::move(req.value);
 
-            Response response;
-            if (std::holds_alternative<ParseError>(*parse_res)) {
-                response = Response{ResponseStatus::Error, std::get<ParseError>(*parse_res).message};
-            } else {
+                Response app_resp;
                 try {
-                    response = handler_.execute(std::get<Command>(*parse_res));
+                    app_resp = handler_.execute(cmd);
                 } catch (const std::exception& e) {
-                    response = Response{ResponseStatus::Error, "Internal error"};
+                    app_resp = Response{ResponseStatus::Error, "Internal error"};
                 } catch (...) {
-                    response = Response{ResponseStatus::Error, "Internal error"};
+                    app_resp = Response{ResponseStatus::Error, "Internal error"};
+                }
+
+                BinaryResponse bin_resp;
+                bin_resp.request_id = req.request_id;
+                switch (app_resp.status) {
+                    case ResponseStatus::Ok:
+                        bin_resp.status = StatusCode::Ok;
+                        bin_resp.payload = std::move(app_resp.payload);
+                        break;
+                    case ResponseStatus::NotFound:
+                        bin_resp.status = StatusCode::NotFound;
+                        break;
+                    case ResponseStatus::Error:
+                        bin_resp.status = StatusCode::Error;
+                        bin_resp.payload = std::move(app_resp.payload);
+                        break;
+                }
+
+                auto bytes = encode_response(bin_resp);
+                if (!send_all(fd, bytes)) {
+                    break;
                 }
             }
+        }
+    } else {
+        LineReader reader(config_.max_line_bytes);
+        reader.append_initial_bytes(std::string_view(reinterpret_cast<const char*>(initial_bytes.data()), initial_bytes.size()));
+        std::string line;
 
-            std::string formatted = format_text_response(response);
-            if (!send_all(fd, formatted)) {
+        while (true) {
+            LineReader::Status status = reader.next_line(fd, line);
+            if (status == LineReader::Status::Closed || status == LineReader::Status::Error) {
                 break;
+            }
+            if (status == LineReader::Status::TooLong) {
+                send_all(fd, "ERROR: Line too long\n");
+                break;
+            }
+            if (status == LineReader::Status::Line) {
+                auto parse_res = parse_text_command(line);
+                if (!parse_res.has_value()) {
+                    continue;  // Blank line: ignore
+                }
+
+                Response response;
+                if (std::holds_alternative<ParseError>(*parse_res)) {
+                    response = Response{ResponseStatus::Error, std::get<ParseError>(*parse_res).message};
+                } else {
+                    try {
+                        response = handler_.execute(std::get<Command>(*parse_res));
+                    } catch (const std::exception& e) {
+                        response = Response{ResponseStatus::Error, "Internal error"};
+                    } catch (...) {
+                        response = Response{ResponseStatus::Error, "Internal error"};
+                    }
+                }
+
+                std::string formatted = format_text_response(response);
+                if (!send_all(fd, formatted)) {
+                    break;
+                }
             }
         }
     }

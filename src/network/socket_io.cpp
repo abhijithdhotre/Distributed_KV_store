@@ -35,6 +35,14 @@ bool send_all(int fd, std::string_view data) {
     return true;
 }
 
+bool send_all(int fd, std::span<const std::uint8_t> data) {
+    return send_all(fd, std::string_view(reinterpret_cast<const char*>(data.data()), data.size()));
+}
+
+void LineReader::append_initial_bytes(std::string_view bytes) {
+    buf_.append(bytes);
+}
+
 LineReader::Status LineReader::next_line(int fd, std::string& out) {
     for (;;) {
         std::size_t nl = buf_.find('\n', scan_);
@@ -77,6 +85,102 @@ LineReader::Status LineReader::next_line(int fd, std::string& out) {
             return Status::Error;
         }
         buf_.append(chunk, static_cast<std::size_t>(n));
+    }
+}
+
+void BinaryFramer::append_initial_bytes(std::span<const std::uint8_t> bytes) {
+    buf_.insert(buf_.end(), bytes.begin(), bytes.end());
+}
+
+BinaryFramer::Status BinaryFramer::next_request(int fd, BinaryRequest& out, std::string& error_msg) {
+    for (;;) {
+        if (buf_.size() - start_ > max_buffer_size_) {
+            error_msg = "Buffer exceeded maximum size";
+            return Status::ProtocolError;
+        }
+
+        if (buf_.size() - start_ >= kBinaryHeaderSize) {
+            std::span<const std::uint8_t> unread(buf_.data() + start_, buf_.size() - start_);
+            auto dec = decode_request(unread);
+            if (dec.status == DecodeResultStatus::Ok) {
+                out = std::move(*dec.request);
+                start_ += dec.bytes_consumed;
+                if (start_ == buf_.size()) {
+                    buf_.clear();
+                    start_ = 0;
+                }
+                return Status::Ok;
+            }
+            if (dec.status != DecodeResultStatus::NeedMoreData) {
+                error_msg = dec.error_message;
+                return Status::ProtocolError;
+            }
+        }
+
+        if (start_ > 0) {
+            buf_.erase(buf_.begin(), buf_.begin() + start_);
+            start_ = 0;
+        }
+
+        char chunk[4096];
+        ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+        if (n == 0) {
+            return Status::Closed;
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return Status::Error;
+        }
+        const auto* uchunk = reinterpret_cast<const std::uint8_t*>(chunk);
+        buf_.insert(buf_.end(), uchunk, uchunk + n);
+    }
+}
+
+BinaryFramer::Status BinaryFramer::next_response(int fd, BinaryResponse& out, std::string& error_msg) {
+    for (;;) {
+        if (buf_.size() - start_ > max_buffer_size_) {
+            error_msg = "Buffer exceeded maximum size";
+            return Status::ProtocolError;
+        }
+
+        if (buf_.size() - start_ >= kBinaryHeaderSize) {
+            std::span<const std::uint8_t> unread(buf_.data() + start_, buf_.size() - start_);
+            auto dec = decode_response(unread);
+            if (dec.status == DecodeResultStatus::Ok) {
+                out = std::move(*dec.response);
+                start_ += dec.bytes_consumed;
+                if (start_ == buf_.size()) {
+                    buf_.clear();
+                    start_ = 0;
+                }
+                return Status::Ok;
+            }
+            if (dec.status != DecodeResultStatus::NeedMoreData) {
+                error_msg = dec.error_message;
+                return Status::ProtocolError;
+            }
+        }
+
+        if (start_ > 0) {
+            buf_.erase(buf_.begin(), buf_.begin() + start_);
+            start_ = 0;
+        }
+
+        char chunk[4096];
+        ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+        if (n == 0) {
+            return Status::Closed;
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return Status::Error;
+        }
+        const auto* uchunk = reinterpret_cast<const std::uint8_t*>(chunk);
+        buf_.insert(buf_.end(), uchunk, uchunk + n);
     }
 }
 

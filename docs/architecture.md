@@ -11,18 +11,21 @@ The goal is to build a high-performance distributed key-value storage system in 
            ▼
 ┌──────────────────────────────────────┐
 │  Network Layer (POSIX Sockets)       │
-│  - LineReader / Framing              │
-│  - Connection lifecycle tracking     │
+│  - Protocol Autodetection            │
+│  - LineReader (Text)                 │
+│  - BinaryFramer (Binary)             │
+│  - Thread & Connection lifecycle     │
 └──────────────────┬───────────────────┘
-                   │ complete line
-                   ▼
-┌──────────────────────────────────────┐
-│  Protocol Parser                     │
-│  - Text (Phase 1) / Binary (Phase 2) │
-│  - Produces Command{type,key,val}    │
-└──────────────────┬───────────────────┘
-                   │ Command
-                   ▼
+                   │
+         ┌─────────┴─────────┐
+         ▼                   ▼
+┌──────────────────┐┌──────────────────┐
+│ Text Protocol    ││ Binary Protocol  │
+│ - ASCII Grammar  ││ - 16B BE Header  │
+└────────┬─────────┘└────────┬─────────┘
+         │                   │
+         └─────────┬─────────┘
+                   ▼ Command{type, key, val}
 ┌──────────────────────────────────────┐
 │  Request Handler                     │
 │  - Routes commands to state machine  │
@@ -32,26 +35,27 @@ The goal is to build a high-performance distributed key-value storage system in 
                    ▼
 ┌──────────────────────────────────────┐
 │  Storage Engine                      │
-│  - Phase 1: Thread-safe in-memory map│
-│  - Phase 3: WAL                      │
+│  - Phase 1/2: Thread-safe in-memory  │
+│  - Phase 3: WAL (Write-Ahead Log)    │
 │  - Phase 4/5: MemTable & SSTables    │
 └──────────────────┬───────────────────┘
                    ▼
                Disk Storage
 ```
 
-## Phase 1 Implementation Details
+## Protocol & Network Framing (Phases 1 & 2)
 
-### Concurrency and Thread Safety
-- **Threading Model:** Multi-threaded connection-per-client model. The main server thread accepts connections and assigns each to an active worker thread.
-- **Worker Management:** All worker threads are tracked in an internal map and properly joined upon shutdown. No detached threads are used, preventing use-after-free conditions.
-- **Storage Protection:** The `StorageEngine` protects its internal `std::unordered_map` with a fine-grained `std::mutex` and `std::lock_guard`. Reads and writes are completely thread-safe.
+### Dual Protocol Autodetection
+The server listens on a single port (default: 9000) and automatically detects the client's protocol:
+- **Binary Connection:** If the first two bytes match `0x4B 0x56` (magic `'K'`, `'V'`), the connection is processed by `BinaryFramer`.
+- **Text Connection:** Otherwise, it is processed by `LineReader`.
+- Both decoders produce the identical protocol-agnostic `Command` struct (`Set`, `Get`, `Delete`).
 
-### Network Stream Framing
-- TCP delivers streams of bytes without message boundaries. Phase 1 introduces `LineReader`, which buffers partial reads and splits incoming traffic strictly on `\n` boundaries.
-- Pipelined requests (multiple commands in one packet) and fragmented requests (commands split across packets) are handled deterministically without data loss.
+### Framing Mechanisms
+- **Text (`LineReader`):** Buffers incoming bytes until `\n` is found. Protects against fragmentation and pipelining.
+- **Binary (`BinaryFramer`):** Reads the fixed 16-byte header, decodes `Key Length` and `Value Length`, and buffers until the exact payload size is received. Completely immune to delimiter collisions and allows binary payloads (e.g. embedded null bytes `\0`).
 
-### Connection Lifecycle & Graceful Shutdown
-- Safe shutdown: `stop()` shuts down all active client sockets (`SHUT_RDWR`), wakes the accept thread via listen socket shutdown, waits for workers to finish, and joins all threads.
-- Robust signal handling: `SIGPIPE` is ignored globally to prevent server crashes on client disconnects. `SIGINT` and `SIGTERM` are handled via synchronous `sigwait()`.
-- Connection limits: Configurable maximum connection cap (default 1024) protects against descriptor exhaustion.
+### Concurrency & Storage Engine
+- **Connection-Per-Thread:** The main thread accepts connections and tracks worker threads in an internal registry.
+- **Graceful Shutdown:** `Server::stop()` signals client sockets (`SHUT_RDWR`), wakes the accept thread, waits for workers to finish, and joins all threads with zero memory leaks.
+- **Storage Protection:** `StorageEngine` protects its internal `std::unordered_map` with `std::mutex` and `std::lock_guard`.
