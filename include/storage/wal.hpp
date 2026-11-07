@@ -1,0 +1,108 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace kv {
+namespace storage {
+
+// On-disk WAL wire constants:
+// +------------------+---------------+----------------+----------------+---------+-----------+
+// | CRC32 (4B BE)    | Type (1B)     | KeyLen (4B BE) | ValLen (4B BE) | Key     | Value     |
+// +------------------+---------------+----------------+----------------+---------+-----------+
+inline constexpr std::size_t kWalHeaderSize = 13;
+inline constexpr std::size_t kWalMaxKeySize = 64 * 1024;           // 64 KiB
+inline constexpr std::size_t kWalMaxValueSize = 16 * 1024 * 1024;  // 16 MiB
+
+enum class WalRecordType : std::uint8_t {
+    Set = 0x01,
+    Delete = 0x02
+};
+
+enum class SyncPolicy {
+    EveryWrite,  // Calls fdatasync() after every appended record (strict durability).
+    Manual       // Leaves flushing to OS page cache or explicit sync() calls.
+};
+
+struct WalRecord {
+    WalRecordType type = WalRecordType::Set;
+    std::string key;
+    std::string value;
+};
+
+enum class WalDecodeStatus {
+    Ok,
+    NeedMoreData,
+    CorruptedCrc,
+    InvalidType,
+    PayloadTooLarge
+};
+
+struct WalDecodeResult {
+    WalDecodeStatus status = WalDecodeStatus::NeedMoreData;
+    std::size_t bytes_consumed = 0;
+    std::optional<WalRecord> record;
+    std::string error_message;
+};
+
+// Serializes a WAL record into its binary on-disk format with a leading CRC32 checksum.
+std::vector<std::uint8_t> encode_wal_record(WalRecordType type,
+                                            std::string_view key,
+                                            std::string_view value = {});
+std::vector<std::uint8_t> encode_wal_record(const WalRecord& record);
+
+// Decodes a single WAL record from the front of `buffer` and verifies its CRC32 checksum.
+WalDecodeResult decode_wal_record(std::span<const std::uint8_t> buffer);
+
+// Write-Ahead Log managing durable append-only persistence and crash recovery.
+// Note: Thread synchronization is managed by the owning StorageEngine.
+class Wal {
+public:
+    explicit Wal(const std::filesystem::path& path, SyncPolicy policy = SyncPolicy::EveryWrite);
+    ~Wal();
+
+    Wal(const Wal&) = delete;
+    Wal& operator=(const Wal&) = delete;
+    Wal(Wal&& other) noexcept;
+    Wal& operator=(Wal&& other) noexcept;
+
+    // Appends a SET record to the log (and syncs to disk if SyncPolicy::EveryWrite).
+    void append_set(std::string_view key, std::string_view value);
+
+    // Appends a DELETE record to the log (and syncs to disk if SyncPolicy::EveryWrite).
+    void append_delete(std::string_view key);
+
+    // Flushes buffered kernel pages to persistent storage via fdatasync().
+    void sync();
+
+    // Reads the WAL from offset 0, verifies CRC32 checksums, and invokes `apply_fn`
+    // for each valid record in order.
+    // If a torn/corrupted record is encountered at the tail (e.g. from a sudden power
+    // cut or SIGKILL mid-write), truncates the file back to the last valid record boundary.
+    // Returns the number of valid records replayed.
+    std::size_t replay(const std::function<void(const WalRecord&)>& apply_fn);
+
+    // Truncates the WAL to 0 bytes (used when flushing MemTable to SSTables in later phases).
+    void clear();
+
+    const std::filesystem::path& path() const noexcept { return path_; }
+    std::uint64_t file_size() const;
+
+private:
+    void write_raw(std::span<const std::uint8_t> bytes);
+    void close_fd() noexcept;
+
+    std::filesystem::path path_;
+    SyncPolicy policy_ = SyncPolicy::EveryWrite;
+    int fd_ = -1;
+};
+
+}  // namespace storage
+}  // namespace kv

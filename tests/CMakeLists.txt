@@ -12,6 +12,7 @@ add_executable(unit_tests
     unit/test_binary_protocol.cpp
     unit/test_storage_engine.cpp
     unit/test_request_handler.cpp
+    unit/test_wal.cpp
 )
 target_link_libraries(unit_tests PRIVATE kvcore GTest::gtest_main)
 add_test(NAME unit_tests COMMAND unit_tests)
@@ -19,6 +20,7 @@ add_test(NAME unit_tests COMMAND unit_tests)
 add_executable(integration_tests
     integration/test_server.cpp
     integration/test_binary_server.cpp
+    integration/test_crash_recovery.cpp
 )
 target_link_libraries(integration_tests PRIVATE kvcore GTest::gtest_main)
 add_test(NAME integration_tests COMMAND integration_tests)

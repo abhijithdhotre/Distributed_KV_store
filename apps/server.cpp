@@ -13,6 +13,8 @@ void print_usage(const char* prog) {
               << "Options:\n"
               << "  --host <ip>    Bind host address (default: 127.0.0.1)\n"
               << "  --port <port>  Bind port number (default: 9000, 1-65535)\n"
+              << "  --wal <path>   Write-Ahead Log file path (default: data/kv.wal)\n"
+              << "  --no-wal       Run purely in-memory without WAL persistence\n"
               << "  --help, -h     Show this help message\n";
 }
 
@@ -30,6 +32,7 @@ int main(int argc, char* argv[]) {
     pthread_sigmask(SIG_BLOCK, &sigset, nullptr);
 
     kv::network::ServerConfig config;
+    config.wal_path = "data/kv.wal";
 
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
@@ -53,6 +56,14 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             config.port = *port_opt;
+        } else if (arg == "--wal") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --wal requires a file path\n";
+                return 1;
+            }
+            config.wal_path = argv[++i];
+        } else if (arg == "--no-wal") {
+            config.wal_path.clear();
         } else {
             // Positional port for backwards compatibility
             auto port_opt = kv::network::parse_port(arg);

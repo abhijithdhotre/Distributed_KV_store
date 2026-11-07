@@ -24,6 +24,8 @@ find_package(Threads REQUIRED)
 
 # Common library for key-value store core functionality
 add_library(kvcore STATIC
+    src/common/crc32.cpp
+    src/storage/wal.cpp
     src/storage/storage_engine.cpp
     src/network/text_protocol.cpp
     src/network/binary_protocol.cpp
