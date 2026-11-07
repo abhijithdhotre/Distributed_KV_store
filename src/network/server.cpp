@@ -20,7 +20,9 @@
 namespace kv {
 namespace network {
 
-Server::Server(ServerConfig config) : config_(std::move(config)) {}
+Server::Server(ServerConfig config)
+    : config_(std::move(config)),
+      engine_(config_.wal_path, config_.wal_sync_policy) {}
 
 Server::~Server() {
     stop();
