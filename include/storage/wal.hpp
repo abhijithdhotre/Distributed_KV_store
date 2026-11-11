@@ -63,6 +63,15 @@ WalDecodeResult decode_wal_record(std::span<const std::uint8_t> buffer);
 
 // Write-Ahead Log managing durable append-only persistence and crash recovery.
 // Note: Thread synchronization is managed by the owning StorageEngine.
+//
+// Invariant: every append starts exactly at the end of the last complete record.
+// Replay stops at the first invalid record, so a record appended after a broken one
+// would be silently discarded on restart. To keep the invariant:
+//   * A non-empty log must be replay()ed (which validates it) before appending.
+//   * A failed append truncates the log back to the end of the last complete record.
+//   * If that rollback fails, or fdatasync() fails (after which the on-disk state is
+//     unknown), the WAL enters a failed state and refuses all further appends.
+//     Restarting the process recovers: replay() validates whatever reached the disk.
 class Wal {
 public:
     explicit Wal(const std::filesystem::path& path, SyncPolicy policy = SyncPolicy::EveryWrite);
@@ -74,34 +83,49 @@ public:
     Wal& operator=(Wal&& other) noexcept;
 
     // Appends a SET record to the log (and syncs to disk if SyncPolicy::EveryWrite).
+    // Throws std::system_error if the write fails; the partial record is rolled back,
+    // so the log is unchanged. Throws std::runtime_error if the WAL has failed (see
+    // failed()), and std::logic_error if a non-empty log has not been replay()ed yet.
     void append_set(std::string_view key, std::string_view value);
 
-    // Appends a DELETE record to the log (and syncs to disk if SyncPolicy::EveryWrite).
+    // Appends a DELETE record to the log. Same behavior and errors as append_set().
     void append_delete(std::string_view key);
 
     // Flushes buffered kernel pages to persistent storage via fdatasync().
+    // On failure, puts the WAL into the failed state and throws std::system_error.
+    // Note: if this fails for a record just appended, that record may or may not
+    // survive a restart -- the caller must treat the write's outcome as unknown.
     void sync();
 
     // Reads the WAL from offset 0, verifies CRC32 checksums, and invokes `apply_fn`
     // for each valid record in order.
     // If a torn/corrupted record is encountered at the tail (e.g. from a sudden power
     // cut or SIGKILL mid-write), truncates the file back to the last valid record boundary.
+    // Must be called before appending to a WAL that was non-empty when opened.
     // Returns the number of valid records replayed.
     std::size_t replay(const std::function<void(const WalRecord&)>& apply_fn);
 
     // Truncates the WAL to 0 bytes (used when flushing MemTable to SSTables in later phases).
     void clear();
 
+    // True once an I/O failure has left the log in a state that further appends could
+    // corrupt. A failed WAL rejects every append; restart the process to recover.
+    bool failed() const noexcept { return failed_; }
+
     const std::filesystem::path& path() const noexcept { return path_; }
     std::uint64_t file_size() const;
 
 private:
-    void write_raw(std::span<const std::uint8_t> bytes);
+    void append_record(std::span<const std::uint8_t> bytes);
+    void rollback_failed_append() noexcept;
     void close_fd() noexcept;
 
     std::filesystem::path path_;
     SyncPolicy policy_ = SyncPolicy::EveryWrite;
     int fd_ = -1;
+    std::uint64_t end_offset_ = 0;  // End of the last complete record; the next append goes here.
+    bool needs_replay_ = false;     // Opened non-empty and not yet validated by replay().
+    bool failed_ = false;           // See failed().
 };
 
 }  // namespace storage

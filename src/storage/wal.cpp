@@ -145,11 +145,15 @@ Wal::Wal(const std::filesystem::path& path, SyncPolicy policy)
                                 "Failed to open WAL file: " + path_.string());
     }
 
-    if (::lseek(fd_, 0, SEEK_END) < 0) {
+    struct stat st{};
+    if (::fstat(fd_, &st) < 0) {
         int err = errno;
         close_fd();
-        throw std::system_error(err, std::generic_category(), "Failed to seek to end of WAL file");
+        throw std::system_error(err, std::generic_category(), "fstat() failed on WAL file");
     }
+    // Existing contents are untrusted until replay() validates them: the tail may be torn.
+    end_offset_ = static_cast<std::uint64_t>(st.st_size);
+    needs_replay_ = end_offset_ > 0;
 }
 
 Wal::~Wal() {
@@ -159,7 +163,10 @@ Wal::~Wal() {
 Wal::Wal(Wal&& other) noexcept
     : path_(std::move(other.path_)),
       policy_(other.policy_),
-      fd_(std::exchange(other.fd_, -1)) {}
+      fd_(std::exchange(other.fd_, -1)),
+      end_offset_(other.end_offset_),
+      needs_replay_(other.needs_replay_),
+      failed_(other.failed_) {}
 
 Wal& Wal::operator=(Wal&& other) noexcept {
     if (this != &other) {
@@ -167,6 +174,9 @@ Wal& Wal::operator=(Wal&& other) noexcept {
         path_ = std::move(other.path_);
         policy_ = other.policy_;
         fd_ = std::exchange(other.fd_, -1);
+        end_offset_ = other.end_offset_;
+        needs_replay_ = other.needs_replay_;
+        failed_ = other.failed_;
     }
     return *this;
 }
@@ -178,46 +188,81 @@ void Wal::close_fd() noexcept {
     }
 }
 
-void Wal::write_raw(std::span<const std::uint8_t> bytes) {
+void Wal::append_record(std::span<const std::uint8_t> bytes) {
+    if (failed_) {
+        throw std::runtime_error("WAL rejected the write after an earlier I/O failure; "
+                                 "restart to recover");
+    }
+    if (needs_replay_) {
+        throw std::logic_error("WAL must be replayed before appending to an existing log");
+    }
+
+    // pwrite() at an explicit offset, so the position never depends on what a failed
+    // write may have left behind.
     std::size_t written = 0;
     while (written < bytes.size()) {
-        ssize_t n = ::write(fd_, bytes.data() + written, bytes.size() - written);
+        ssize_t n = ::pwrite(fd_, bytes.data() + written, bytes.size() - written,
+                             static_cast<off_t>(end_offset_ + written));
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            throw std::system_error(errno, std::generic_category(), "Failed to write to WAL file");
+            const int err = errno;
+            rollback_failed_append();
+            throw std::system_error(err, std::generic_category(), "Failed to write to WAL file");
         }
         written += static_cast<std::size_t>(n);
     }
+    end_offset_ += bytes.size();
 
     if (policy_ == SyncPolicy::EveryWrite) {
         sync();
     }
 }
 
+void Wal::rollback_failed_append() noexcept {
+    // Part of the record may have reached the file (e.g. the disk filled up mid-write).
+    // Cut it off so the next append starts at a record boundary. If even that fails,
+    // stop accepting writes: anything appended after the partial record would be
+    // discarded by replay() on the next restart.
+    if (::ftruncate(fd_, static_cast<off_t>(end_offset_)) < 0) {
+        failed_ = true;
+    }
+}
+
 void Wal::append_set(std::string_view key, std::string_view value) {
     auto encoded = encode_wal_record(WalRecordType::Set, key, value);
-    write_raw(encoded);
+    append_record(encoded);
 }
 
 void Wal::append_delete(std::string_view key) {
     auto encoded = encode_wal_record(WalRecordType::Delete, key);
-    write_raw(encoded);
+    append_record(encoded);
 }
 
 void Wal::sync() {
+    if (failed_) {
+        throw std::runtime_error("WAL cannot be synced after an earlier I/O failure; "
+                                 "restart to recover");
+    }
     while (::fdatasync(fd_) < 0) {
         if (errno == EINTR) {
             continue;
         }
-        throw std::system_error(errno, std::generic_category(), "fdatasync() failed on WAL file");
+        // After a failed fdatasync() the kernel may have dropped the unwritten pages, so
+        // the on-disk log can end in a hole or a torn record. Appending past it would
+        // put later records where replay() never reaches them.
+        const int err = errno;
+        failed_ = true;
+        throw std::system_error(err, std::generic_category(), "fdatasync() failed on WAL file");
     }
 }
 
 std::size_t Wal::replay(const std::function<void(const WalRecord&)>& apply_fn) {
     const std::uint64_t total_bytes = file_size();
     if (total_bytes == 0) {
+        end_offset_ = 0;
+        needs_replay_ = false;
         return 0;
     }
 
@@ -266,11 +311,9 @@ std::size_t Wal::replay(const std::function<void(const WalRecord&)>& apply_fn) {
         }
     }
 
-    if (::lseek(fd_, 0, SEEK_END) < 0) {
-        throw std::system_error(errno, std::generic_category(),
-                                "lseek() failed after WAL replay");
-    }
-
+    // `offset` is now the end of the last valid record (any torn tail was truncated).
+    end_offset_ = offset;
+    needs_replay_ = false;
     return records_replayed;
 }
 
@@ -278,9 +321,8 @@ void Wal::clear() {
     if (::ftruncate(fd_, 0) < 0) {
         throw std::system_error(errno, std::generic_category(), "ftruncate(0) failed on WAL");
     }
-    if (::lseek(fd_, 0, SEEK_SET) < 0) {
-        throw std::system_error(errno, std::generic_category(), "lseek(0) failed on WAL");
-    }
+    end_offset_ = 0;
+    needs_replay_ = false;
     sync();
 }
 
