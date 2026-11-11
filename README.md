@@ -21,6 +21,7 @@ A high-performance, crash-resilient key-value storage system written in modern *
 - **Durable Write-Ahead Logging:** Every mutation (`SET` / `DELETE`) is serialized and persisted to an append-only WAL before modifying in-memory state, with configurable `SyncPolicy` (`EveryWrite` via `fdatasync()` or `Manual`).
 - **CRC32 Checksum Integrity:** Each WAL record is prefixed with a 13-byte header containing an IEEE 802.3 **CRC32 checksum** (`[CRC32: 4B][Type: 1B][KeyLen: 4B][ValLen: 4B][Key][Value]`) to detect silent disk bit-rot and partial writes.
 - **Automatic Startup Replay & Self-Healing:** On server startup, the engine replays the WAL from offset `0` to reconstruct state. If a torn or corrupted record is detected at the tail (e.g., from a sudden power cut or `SIGKILL` mid-write), the WAL automatically truncates back to the last valid record boundary.
+- **Failed-Write Rollback & Fail-Stop:** Every append starts exactly at the end of the last complete record. If a write fails partway (e.g., disk full), the partial record is truncated away and the client receives an error, so later writes stay reachable by replay. If that rollback fails, or `fdatasync()` fails (leaving the on-disk state unknown), the WAL refuses all further writes until the server is restarted, instead of acknowledging writes that recovery would discard.
 
 ---
 

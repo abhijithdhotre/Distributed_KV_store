@@ -1,11 +1,15 @@
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
+#include <csignal>
 #include <cstdint>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "common/crc32.hpp"
@@ -39,6 +43,44 @@ private:
     std::filesystem::path dir_;
     static inline int counter_ = 0;
 };
+
+// Simulates a full disk: lowers this process's maximum file size (RLIMIT_FSIZE) while in scope.
+// A write that crosses the limit is cut short by the kernel and the retry fails with EFBIG,
+// leaving a genuinely partial record in the file -- the same state a full disk produces.
+class ScopedFileSizeLimit {
+public:
+    explicit ScopedFileSizeLimit(std::uint64_t max_bytes) {
+        // Exceeding the limit raises SIGXFSZ, which kills the process unless ignored.
+        old_handler_ = std::signal(SIGXFSZ, SIG_IGN);
+        if (::getrlimit(RLIMIT_FSIZE, &old_limit_) != 0) {
+            throw std::system_error(errno, std::generic_category(), "getrlimit(RLIMIT_FSIZE)");
+        }
+        rlimit lowered = old_limit_;
+        lowered.rlim_cur = static_cast<rlim_t>(max_bytes);
+        if (::setrlimit(RLIMIT_FSIZE, &lowered) != 0) {
+            throw std::system_error(errno, std::generic_category(), "setrlimit(RLIMIT_FSIZE)");
+        }
+    }
+
+    ~ScopedFileSizeLimit() {
+        ::setrlimit(RLIMIT_FSIZE, &old_limit_);
+        std::signal(SIGXFSZ, old_handler_);
+    }
+
+    ScopedFileSizeLimit(const ScopedFileSizeLimit&) = delete;
+    ScopedFileSizeLimit& operator=(const ScopedFileSizeLimit&) = delete;
+
+private:
+    rlimit old_limit_{};
+    void (*old_handler_)(int) = SIG_DFL;
+};
+
+std::vector<WalRecord> replay_all(const std::filesystem::path& path) {
+    Wal wal(path);
+    std::vector<WalRecord> records;
+    wal.replay([&](const WalRecord& r) { records.push_back(r); });
+    return records;
+}
 
 }  // namespace
 
@@ -201,6 +243,85 @@ TEST(WalTest, TornWriteAtTailIsTruncatedAndHealed) {
     }
 }
 
+TEST(WalTest, FailedAppendIsRolledBackSoLaterAppendsSurviveRestart) {
+    TempWalDir tmp;
+    auto wal_path = tmp.file();
+
+    {
+        Wal wal(wal_path, SyncPolicy::EveryWrite);
+        wal.append_set("A", "10");
+        wal.append_set("B", "20");
+        const std::uint64_t valid_size = wal.file_size();
+
+        {
+            // The disk "fills up" 100 bytes into the next record's 4 KiB value.
+            ScopedFileSizeLimit disk_full(valid_size + 100);
+            EXPECT_THROW(wal.append_set("C", std::string(4096, 'x')), std::system_error);
+        }
+
+        // The partial record must not be left behind in the log.
+        EXPECT_EQ(wal.file_size(), valid_size);
+        EXPECT_FALSE(wal.failed());  // Rolled back cleanly, so the WAL keeps working.
+
+        // A write acknowledged after the failure must be durable.
+        wal.append_set("D", "40");
+    }
+
+    auto records = replay_all(wal_path);
+    ASSERT_EQ(records.size(), 3U);
+    EXPECT_EQ(records[0].key, "A");
+    EXPECT_EQ(records[1].key, "B");
+    EXPECT_EQ(records[2].key, "D");
+    EXPECT_EQ(records[2].value, "40");
+}
+
+TEST(WalTest, RejectsAppendsWhenFailedWriteCannotBeRolledBack) {
+    // Writes to /dev/full fail with ENOSPC and ftruncate() on a device fails with EINVAL,
+    // so the failed write cannot be rolled back.
+    if (!std::filesystem::exists("/dev/full")) {
+        GTEST_SKIP() << "/dev/full is not available";
+    }
+    Wal wal("/dev/full", SyncPolicy::Manual);
+
+    EXPECT_THROW(wal.append_set("A", "10"), std::system_error);
+    EXPECT_TRUE(wal.failed());
+
+    // Later writes are refused instead of being appended after a possibly partial record.
+    EXPECT_THROW(wal.append_set("B", "20"), std::runtime_error);
+    EXPECT_THROW(wal.append_delete("A"), std::runtime_error);
+}
+
+TEST(WalTest, RejectsAppendsAfterSyncFailure) {
+    // Writes to /dev/null succeed, but fdatasync() on it fails with EINVAL.
+    if (!std::filesystem::exists("/dev/null")) {
+        GTEST_SKIP() << "/dev/null is not available";
+    }
+    Wal wal("/dev/null", SyncPolicy::EveryWrite);
+
+    EXPECT_THROW(wal.append_set("A", "10"), std::system_error);
+    EXPECT_TRUE(wal.failed());
+
+    EXPECT_THROW(wal.append_set("B", "20"), std::runtime_error);
+    EXPECT_THROW(wal.sync(), std::runtime_error);
+}
+
+TEST(WalTest, RejectsAppendToExistingLogUntilReplayed) {
+    TempWalDir tmp;
+    auto wal_path = tmp.file();
+    {
+        Wal wal(wal_path);
+        wal.append_set("A", "10");
+    }
+
+    // The existing contents have not been validated yet, so the tail might be torn.
+    Wal wal(wal_path);
+    EXPECT_THROW(wal.append_set("B", "20"), std::logic_error);
+
+    EXPECT_EQ(wal.replay([](const WalRecord&) {}), 1U);
+    wal.append_set("B", "20");
+    EXPECT_EQ(replay_all(wal_path).size(), 2U);
+}
+
 TEST(StorageEngineWalTest, ReconstructsStateAcrossRestarts) {
     TempWalDir tmp;
     auto wal_path = tmp.file();
@@ -232,4 +353,28 @@ TEST(StorageEngineWalTest, ReconstructsStateAcrossRestarts) {
         ASSERT_TRUE(c.has_value());
         EXPECT_EQ(*c, "30");
     }
+}
+
+TEST(StorageEngineWalTest, FailedWriteIsNotAppliedAndLaterWritesSurviveRestart) {
+    TempWalDir tmp;
+    auto wal_path = tmp.file();
+
+    {
+        StorageEngine engine(wal_path);
+        engine.set("A", "10");
+
+        {
+            ScopedFileSizeLimit disk_full(std::filesystem::file_size(wal_path) + 100);
+            EXPECT_THROW(engine.set("big", std::string(4096, 'x')), std::system_error);
+        }
+        EXPECT_FALSE(engine.get("big").has_value());
+
+        engine.set("B", "20");  // Acknowledged to the client after the failed write.
+    }
+
+    StorageEngine recovered(wal_path);
+    EXPECT_EQ(recovered.size(), 2U);
+    EXPECT_EQ(recovered.get("A"), std::optional<std::string>("10"));
+    EXPECT_EQ(recovered.get("B"), std::optional<std::string>("20"));
+    EXPECT_FALSE(recovered.get("big").has_value());
 }
