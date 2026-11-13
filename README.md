@@ -4,7 +4,7 @@ A high-performance, crash-resilient key-value storage system written in modern *
 
 ---
 
-## Features (Phases 1–3)
+## Features (Phases 1–4)
 
 ### Phase 1 — Core Engine & Concurrent TCP Server
 - **Multi-Threaded Networking:** Concurrent TCP server with per-connection worker threads, active connection tracking (up to 1,024 concurrent clients), and background worker reaping.
@@ -22,6 +22,13 @@ A high-performance, crash-resilient key-value storage system written in modern *
 - **CRC32 Checksum Integrity:** Each WAL record is prefixed with a 13-byte header containing an IEEE 802.3 **CRC32 checksum** (`[CRC32: 4B][Type: 1B][KeyLen: 4B][ValLen: 4B][Key][Value]`) to detect silent disk bit-rot and partial writes.
 - **Automatic Startup Replay & Self-Healing:** On server startup, the engine replays the WAL from offset `0` to reconstruct state. If a torn or corrupted record is detected at the tail (e.g., from a sudden power cut or `SIGKILL` mid-write), the WAL automatically truncates back to the last valid record boundary.
 - **Failed-Write Rollback & Fail-Stop:** Every append starts exactly at the end of the last complete record. If a write fails partway (e.g., disk full), the partial record is truncated away and the client receives an error, so later writes stay reachable by replay. If that rollback fails, or `fdatasync()` fails (leaving the on-disk state unknown), the WAL refuses all further writes until the server is restarted, instead of acknowledging writes that recovery would discard.
+
+### Phase 4 — Sorted MemTable & Tombstones
+- **Sorted MemTable:** The in-memory hash map is replaced by a `MemTable` (`std::map` with transparent `std::less<>` lookups) that keeps keys in unsigned byte order (`memcmp` order) — the order on-disk SSTables will use in Phase 5.
+- **Tombstones:** `DELETE` records a tombstone instead of erasing the key, so a deleted key stays hidden once older data lives on disk. An empty value remains a real value, distinct from a deletion.
+- **Three-Way Lookups:** Lookups report `Found`, `Deleted`, or `Absent`, so a read can stop at a tombstone instead of falling through to older data.
+- **Memory Accounting:** The MemTable tracks its approximate footprint (key + value + per-entry overhead), which Phase 5 will use to decide when to flush to disk.
+- **WAL and Memory Always Agree:** Each write reaches the MemTable only after its WAL record is written, under one mutex, and the in-memory step cannot fail halfway — so memory always matches what recovery would rebuild.
 
 ---
 
@@ -45,16 +52,18 @@ Distributed_KV_store/
 │   ├── server/
 │   │   └── request_handler.hpp     # Protocol-agnostic command dispatcher
 │   └── storage/
-│       ├── storage_engine.hpp      # Thread-safe KV engine integrated with WAL
+│       ├── memtable.hpp            # Sorted MemTable with tombstones & memory accounting
+│       ├── storage_engine.hpp      # Thread-safe KV engine: WAL + MemTable
 │       └── wal.hpp                 # Append-only Write-Ahead Log & replay engine
 ├── src/                            # Core library (kvcore) implementations
 ├── tests/
-│   ├── unit/                       # Unit tests (Text/Binary protocol, Storage, Handler, WAL)
+│   ├── unit/                       # Unit tests (Text/Binary protocol, Storage, MemTable, Handler, WAL)
 │   └── integration/                # End-to-end server & SIGKILL crash recovery tests
 ├── scripts/
 │   └── interactive_demo.py         # Visual hex-dump & protocol comparison walkthrough
 └── docs/
     ├── protocols.md                # Binary & Text protocol specifications
+    ├── storage.md                  # WAL, MemTable, recovery & Phase 5 design notes
     └── system_workflow.md          # Architecture & lifecycle sequence diagrams
 ```
 
@@ -155,3 +164,4 @@ python3 scripts/interactive_demo.py
 ## Documentation
 - [**Protocol Architecture & Packet Specification**](docs/protocols.md) — Detailed wire layouts, framing state machines, and socket I/O mechanics.
 - [**System Architecture & End-to-End Workflow**](docs/system_workflow.md) — Threading model, request execution pipeline, and graceful shutdown sequence.
+- [**Storage Engine**](docs/storage.md) — Write and read paths, the MemTable and tombstones, WAL failure handling, recovery, and design notes for Phase 5.
