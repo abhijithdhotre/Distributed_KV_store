@@ -11,6 +11,7 @@ add_executable(unit_tests
     unit/test_text_protocol.cpp
     unit/test_binary_protocol.cpp
     unit/test_storage_engine.cpp
+    unit/test_memtable.cpp
     unit/test_request_handler.cpp
     unit/test_wal.cpp
 )

@@ -26,6 +26,7 @@ find_package(Threads REQUIRED)
 add_library(kvcore STATIC
     src/common/crc32.cpp
     src/storage/wal.cpp
+    src/storage/memtable.cpp
     src/storage/storage_engine.cpp
     src/network/text_protocol.cpp
     src/network/binary_protocol.cpp
