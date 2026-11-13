@@ -34,10 +34,10 @@ The goal is to build a high-performance distributed key-value storage system in 
                    │ set / get / del
                    ▼
 ┌──────────────────────────────────────┐
-│  Storage Engine                      │
-│  - Phase 1/2: Thread-safe in-memory  │
+│  Storage Engine (one std::mutex)     │
 │  - Phase 3: WAL (Write-Ahead Log)    │
-│  - Phase 4/5: MemTable & SSTables    │
+│  - Phase 4: Sorted MemTable          │
+│  - Phase 5: SSTables (planned)       │
 └──────────────────┬───────────────────┘
                    ▼
                Disk Storage
@@ -58,4 +58,4 @@ The server listens on a single port (default: 9000) and automatically detects th
 ### Concurrency & Storage Engine
 - **Connection-Per-Thread:** The main thread accepts connections and tracks worker threads in an internal registry.
 - **Graceful Shutdown:** `Server::stop()` signals client sockets (`SHUT_RDWR`), wakes the accept thread, waits for workers to finish, and joins all threads with zero memory leaks.
-- **Storage Protection:** `StorageEngine` protects its internal `std::unordered_map` with `std::mutex` and `std::lock_guard`.
+- **Storage Protection:** `StorageEngine` guards its Write-Ahead Log and sorted `MemTable` with a single `std::mutex` (`std::lock_guard`), so the WAL's record order always matches the order the MemTable applied them. See [storage.md](storage.md).
