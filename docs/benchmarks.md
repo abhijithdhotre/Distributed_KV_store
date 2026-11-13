@@ -85,3 +85,56 @@ During the timed benchmark run:
 3. **Arbitrary Binary Payloads:** Unlike text lines, the binary protocol safely carries raw binary keys and values (including embedded `\0`, `\r`, `\n`) without escaping overhead.
 4. **Zero Penalty for Dual Support:** Protocol autodetection happens only once during the first two bytes of a connection, imposing zero overhead on subsequent requests.
 
+
+---
+
+## Phase 4: Sorted MemTable vs Phase 3 Hash Map
+
+### Environment
+Measured on a different machine from the sections above, so compare numbers only within this section.
+- **Machine:** Cloud VM (KVM), 4 vCPUs (Intel Xeon @ 2.10 GHz); the server and the benchmark client share them
+- **OS / Filesystem:** Linux 6.18 (x86_64), ext4
+- **Compiler:** GCC 13.3 (CMake `Release`: `-O3 -DNDEBUG`)
+
+### Methodology
+- **Phase 3** is commit `d657596` (hash map); **Phase 4** is the MemTable version. Same compiler and flags.
+- Binary protocol, 80% GET / 20% SET, 64-byte values, keyspace pre-populated.
+- Each configuration ran 5 rounds. Within a round the two versions ran back to back, alternating which went first, to cancel drift on the shared VM. Tables show the median of the 5 runs.
+- Individual runs on this VM vary by up to ±15%, so the per-round paired change is the more reliable comparison.
+
+### Results
+| Configuration | Version | Throughput (req/s) | p50 | p99 | p99.9 |
+|---|---|---|---|---|---|
+| **A:** 8 clients, 10k keys, no WAL, 1M requests | Phase 3 | 215,193 | 20.8 µs | 110.3 µs | 432.7 µs |
+| | Phase 4 | 173,964 | 27.1 µs | 125.8 µs | 523.8 µs |
+| **B:** 8 clients, 100k keys, no WAL, 1M requests | Phase 3 | 179,044 | 27.1 µs | 128.5 µs | 641.0 µs |
+| | Phase 4 | 169,680 | 33.6 µs | 147.5 µs | 598.2 µs |
+| **C:** 8 clients, 10k keys, WAL (`fdatasync` per write), 100k requests | Phase 3 | 21,414 | 335.5 µs | 1,348.0 µs | 3,690.4 µs |
+| | Phase 4 | 21,383 | 338.2 µs | 1,337.9 µs | 3,584.4 µs |
+| **D:** 1 client, 10k keys, no WAL, 200k requests | Phase 3 | 31,528 | 27.7 µs | 65.9 µs | 385.8 µs |
+| | Phase 4 | 31,199 | 28.1 µs | 67.9 µs | 362.7 µs |
+
+**Paired throughput change per round (Phase 4 vs Phase 3):**
+
+| Configuration | Rounds 1–5 | Median |
+|---|---|---|
+| A: 8 clients, 10k keys | −23%, −11%, −3%, −4%, −20% | **−11%** |
+| B: 8 clients, 100k keys | −18%, −14%, −9%, −10%, +35% | **−10%** |
+| C: 8 clients, WAL | +0%, +1%, −4%, −4%, −3% | **−3%** |
+| D: 1 client | −1%, −4%, −2%, +1%, −1% | **−1%** |
+
+### Lookup Cost Without the Network
+Single thread, 2 million random lookups of existing keys, each copying a 64-byte value (GCC `-O3`):
+
+| Keys | Hash map (Phase 3) | MemTable (Phase 4) |
+|---|---|---|
+| 10,000 | 46 ns | 241 ns |
+| 100,000 | 87 ns | 596 ns |
+| 1,000,000 | 269 ns | 1,579 ns |
+
+### Observations
+1. **A single request is not measurably slower.** With one client (D), Phase 4 matches Phase 3 within a few percent: the extra 0.2–0.5 µs per lookup disappears in a ~28 µs round trip.
+2. **With 8 concurrent clients, throughput is about 10% lower.** Since a single request is not slower, the drop most likely comes from lock contention. Every operation holds the engine's single mutex, and the tree lookup keeps it held longer, so more requests find it taken. glibc's default mutex puts a waiting thread to sleep, and waking it costs microseconds, which is why median latency rises by ~6 µs and not by the ~0.2 µs the lookup itself adds.
+3. **With the WAL on (C), there is no difference:** each write's `fdatasync()` dominates.
+4. **Why accept the cost:** sorted keys are what let Phase 5 write the MemTable to disk as a sorted SSTable in one pass, and tombstones keep deletes correct once older data lives on disk. Reducing lock contention (less work under the lock, a writer-preferring reader-writer lock, or a concurrent skip list) belongs to the optimization phase, measured against these numbers.
+5. **Phase 3 WAL baseline:** configuration C also provides Phase 3 numbers with `fdatasync` per write on this machine, which the sections above did not include.
