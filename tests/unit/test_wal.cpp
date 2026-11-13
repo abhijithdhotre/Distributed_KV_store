@@ -7,6 +7,10 @@
 #include <csignal>
 #include <cstdint>
 #include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -377,4 +381,66 @@ TEST(StorageEngineWalTest, FailedWriteIsNotAppliedAndLaterWritesSurviveRestart) 
     EXPECT_EQ(recovered.get("A"), std::optional<std::string>("10"));
     EXPECT_EQ(recovered.get("B"), std::optional<std::string>("20"));
     EXPECT_FALSE(recovered.get("big").has_value());
+}
+
+namespace {
+
+// Succeeds if `engine` holds exactly the contents of `model` for every key in `keys`.
+::testing::AssertionResult matches_model(const StorageEngine& engine,
+                                         const std::map<std::string, std::string>& model,
+                                         const std::vector<std::string>& keys) {
+    if (engine.size() != model.size()) {
+        return ::testing::AssertionFailure()
+               << "engine has " << engine.size() << " keys, model has " << model.size();
+    }
+    for (const std::string& key : keys) {
+        auto it = model.find(key);
+        const auto expected =
+            it == model.end() ? std::nullopt : std::optional<std::string>(it->second);
+        const auto actual = engine.get(key);
+        if (actual != expected) {
+            return ::testing::AssertionFailure()
+                   << "key " << ::testing::PrintToString(key) << ": engine has "
+                   << ::testing::PrintToString(actual) << ", model has "
+                   << ::testing::PrintToString(expected);
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+}  // namespace
+
+TEST(StorageEngineWalTest, RandomOperationsMatchReferenceModelAcrossRestarts) {
+    TempWalDir tmp;
+    auto wal_path = tmp.file();
+
+    // Few keys and values, so overwrites, deletes and re-creations happen constantly.
+    // Includes the empty key and the empty value (the binary protocol allows both).
+    const std::vector<std::string> keys = {"",     "a",    "b",   "ab", std::string("k\0", 2),
+                                           "\x80", "\xff", "key"};
+    const std::vector<std::string> values = {"", "v", "value with spaces",
+                                             std::string("\0\n", 2), std::string(300, 'x')};
+
+    std::mt19937 rng(4242);  // Fixed seed: any failure reproduces exactly.
+    std::map<std::string, std::string> model;
+    auto engine = std::make_unique<StorageEngine>(wal_path, SyncPolicy::Manual);
+
+    for (int op = 0; op < 5000; ++op) {
+        const std::string& key = keys[rng() % keys.size()];
+        if (rng() % 3 == 0) {
+            ASSERT_EQ(engine->del(key), model.erase(key) > 0) << "operation " << op;
+        } else {
+            const std::string& value = values[rng() % values.size()];
+            engine->set(key, value);
+            model[key] = value;
+        }
+        ASSERT_TRUE(matches_model(*engine, model, keys)) << "after operation " << op;
+
+        if (op % 250 == 249) {
+            // Restart: the new engine must rebuild exactly the same state from the WAL alone.
+            engine.reset();
+            engine = std::make_unique<StorageEngine>(wal_path, SyncPolicy::Manual);
+            ASSERT_TRUE(matches_model(*engine, model, keys)) << "after restart at operation " << op;
+        }
+    }
 }

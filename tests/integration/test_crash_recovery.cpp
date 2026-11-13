@@ -109,6 +109,59 @@ TEST_F(CrashRecoveryTest, PersistsAndRecoversStateAcrossServerRestarts) {
     }
 }
 
+TEST_F(CrashRecoveryTest, EmptyValuesAndDeletesSurviveRestart) {
+    // Sends one binary request and returns the server's response.
+    auto request = [](int fd, BinaryFramer& framer, Opcode opcode, std::uint32_t id,
+                      std::string key, std::string value = "") {
+        EXPECT_TRUE(send_all(fd, encode_request(BinaryRequest{opcode, id, std::move(key),
+                                                              std::move(value)})));
+        BinaryResponse resp;
+        std::string err;
+        EXPECT_EQ(framer.next_response(fd, resp, err), BinaryFramer::Status::Ok) << err;
+        return resp;
+    };
+
+    // 1. An empty value (a real value, not a delete), a deleted key, and a key that is
+    //    deleted and then set again.
+    {
+        Server server1(make_config());
+        server1.start();
+        auto sock = connect_tcp("127.0.0.1", server1.port());
+        BinaryFramer framer;
+
+        EXPECT_EQ(request(sock.get(), framer, Opcode::Set, 1, "empty", "").status, StatusCode::Ok);
+        EXPECT_EQ(request(sock.get(), framer, Opcode::Set, 2, "gone", "v").status, StatusCode::Ok);
+        EXPECT_EQ(request(sock.get(), framer, Opcode::Delete, 3, "gone").status, StatusCode::Ok);
+        EXPECT_EQ(request(sock.get(), framer, Opcode::Set, 4, "back", "v1").status, StatusCode::Ok);
+        EXPECT_EQ(request(sock.get(), framer, Opcode::Delete, 5, "back").status, StatusCode::Ok);
+        EXPECT_EQ(request(sock.get(), framer, Opcode::Set, 6, "back", "v2").status, StatusCode::Ok);
+
+        server1.stop();
+    }
+
+    // 2. After replaying the WAL into the MemTable, each key must be in the same state.
+    {
+        Server server2(make_config());
+        server2.start();
+        auto sock = connect_tcp("127.0.0.1", server2.port());
+        BinaryFramer framer;
+
+        BinaryResponse empty = request(sock.get(), framer, Opcode::Get, 7, "empty");
+        EXPECT_EQ(empty.status, StatusCode::Ok);
+        EXPECT_EQ(empty.payload, "");
+
+        EXPECT_EQ(request(sock.get(), framer, Opcode::Get, 8, "gone").status, StatusCode::NotFound);
+        EXPECT_EQ(request(sock.get(), framer, Opcode::Delete, 9, "gone").status,
+                  StatusCode::NotFound);
+
+        BinaryResponse back = request(sock.get(), framer, Opcode::Get, 10, "back");
+        EXPECT_EQ(back.status, StatusCode::Ok);
+        EXPECT_EQ(back.payload, "v2");
+
+        server2.stop();
+    }
+}
+
 TEST_F(CrashRecoveryTest, RecoversFromTornWriteAndContinuesServing) {
     // 1. Write initial data cleanly
     {

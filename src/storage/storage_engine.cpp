@@ -1,7 +1,22 @@
 #include "storage/storage_engine.hpp"
 
+#include <utility>
+
 namespace kv {
 namespace storage {
+
+namespace {
+
+// Applies the MemTable change for a record the WAL already holds. This step must not fail:
+// the client would be told the write failed, yet the record would come back on the next
+// restart. Its only possible failure is std::bad_alloc, which `noexcept` turns into
+// std::terminate(); the restart then replays the WAL, so memory and disk agree again.
+template <typename Mutation>
+void apply_logged(Mutation&& mutation) noexcept {
+    mutation();
+}
+
+}  // namespace
 
 StorageEngine::StorageEngine(const std::filesystem::path& wal_path, SyncPolicy policy) {
     if (!wal_path.empty()) {
@@ -9,10 +24,10 @@ StorageEngine::StorageEngine(const std::filesystem::path& wal_path, SyncPolicy p
         wal_->replay([this](const WalRecord& rec) {
             switch (rec.type) {
                 case WalRecordType::Set:
-                    store_.insert_or_assign(rec.key, rec.value);
+                    memtable_.put(rec.key, rec.value);
                     break;
                 case WalRecordType::Delete:
-                    store_.erase(rec.key);
+                    memtable_.remove(rec.key);
                     break;
             }
         });
@@ -20,32 +35,41 @@ StorageEngine::StorageEngine(const std::filesystem::path& wal_path, SyncPolicy p
 }
 
 void StorageEngine::set(const std::string& key, const std::string& value) {
+    // Copy before writing the WAL: if this allocation fails, nothing has changed yet.
+    std::string key_copy = key;
+    std::string value_copy = value;
+
     std::lock_guard<std::mutex> lock(mutex_);
-    if (wal_) {
-        wal_->append_set(key, value);
+    if (!wal_) {
+        memtable_.put(std::move(key_copy), std::move(value_copy));
+        return;
     }
-    store_.insert_or_assign(key, value);
+    wal_->append_set(key_copy, value_copy);
+    apply_logged([&] { memtable_.put(std::move(key_copy), std::move(value_copy)); });
 }
 
 std::optional<std::string> StorageEngine::get(const std::string& key) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = store_.find(key);
-    if (it == store_.end()) {
+    std::string value;
+    if (memtable_.get(key, &value) != MemTable::Lookup::Found) {
         return std::nullopt;
     }
-    return it->second;
+    return value;
 }
 
 bool StorageEngine::del(const std::string& key) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = store_.find(key);
-    if (it == store_.end()) {
-        return false;
+    if (memtable_.get(key) != MemTable::Lookup::Found) {
+        return false;  // Nothing to delete, so nothing is logged.
     }
-    if (wal_) {
-        wal_->append_delete(key);
+
+    std::string key_copy = key;  // Allocate before writing the WAL.
+    if (!wal_) {
+        memtable_.remove(std::move(key_copy));
+        return true;
     }
-    store_.erase(it);
+    wal_->append_delete(key_copy);
+    apply_logged([&] { memtable_.remove(std::move(key_copy)); });
     return true;
 }
 
@@ -58,7 +82,7 @@ void StorageEngine::sync() {
 
 std::size_t StorageEngine::size() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return store_.size();
+    return memtable_.live_count();
 }
 
 }  // namespace storage

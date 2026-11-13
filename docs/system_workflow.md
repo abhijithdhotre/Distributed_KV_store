@@ -27,9 +27,10 @@ flowchart TD
     end
 
     subgraph StorageLayer["Storage Layer"]
-        Engine["StorageEngine<br/>(Thread-Safe In-Memory Hash Map)"]
+        Engine["StorageEngine<br/>(Thread-Safe)"]
         Mutex["std::mutex"]
-        Map["std::unordered_map<string, string>"]
+        WAL["Write-Ahead Log<br/>(append + fdatasync, on disk)"]
+        MemTable["MemTable<br/>(sorted map + tombstones, in RAM)"]
     end
 
     ClientBin -->|TCP Connection| Server
@@ -43,7 +44,8 @@ flowchart TD
 
     Handler -->|set / get / del| Engine
     Engine --> Mutex
-    Mutex --> Map
+    Mutex -->|first logs the write| WAL
+    Mutex -->|then applies / reads| MemTable
 ```
 
 ---
@@ -56,9 +58,10 @@ Before accepting network traffic, the server configures POSIX signal handling an
 flowchart TD
     Start(["main() Launch"]) --> SigPipe["Ignore SIGPIPE globally<br/>(signal(SIGPIPE, SIG_IGN))"]
     SigPipe --> SigMask["Block SIGINT & SIGTERM<br/>(pthread_sigmask)"]
-    SigMask --> ParseArgs["Parse CLI Flags<br/>(--host, --port)"]
-    
-    ParseArgs --> CreateSocket["socket(AF_INET, SOCK_STREAM, 0)"]
+    SigMask --> ParseArgs["Parse CLI Flags<br/>(--host, --port, --wal / --no-wal)"]
+    ParseArgs --> Recover["Construct StorageEngine<br/>(open WAL, replay records into MemTable)"]
+
+    Recover --> CreateSocket["socket(AF_INET, SOCK_STREAM, 0)"]
     CreateSocket --> ReuseAddr["setsockopt(SO_REUSEADDR)<br/>(Avoids TIME_WAIT port binding conflicts)"]
     ReuseAddr --> Bind["bind(host, port)"]
     Bind --> Listen["listen(listen_fd, SOMAXCONN)"]
@@ -140,21 +143,23 @@ sequenceDiagram
         alt Command == SET
             Handler->>Storage: set(key, value)
             Note over Storage: Acquire std::lock_guard(mutex_)
-            Storage->>Storage: store_.insert_or_assign(k, v)
+            Storage->>Storage: wal_->append_set(k, v), then fdatasync
+            Storage->>Storage: memtable_.put(k, v)
             Note over Storage: Release mutex_
             Storage-->>Handler: void
             Handler-->>Network: Response{Status::Ok}
         else Command == GET
             Handler->>Storage: get(key)
             Note over Storage: Acquire std::lock_guard(mutex_)
-            Storage->>Storage: store_.find(key)
+            Storage->>Storage: memtable_.get(key) returns Found, Deleted or Absent
             Note over Storage: Release mutex_
             Storage-->>Handler: std::optional<string>
             Handler-->>Network: Response{Status::Ok, value} / {Status::NotFound}
         else Command == DELETE
             Handler->>Storage: del(key)
             Note over Storage: Acquire std::lock_guard(mutex_)
-            Storage->>Storage: store_.erase(key)
+            Storage->>Storage: if the key is live, wal_->append_delete(key), then fdatasync
+            Storage->>Storage: memtable_.remove(key) records a tombstone
             Note over Storage: Release mutex_
             Storage-->>Handler: bool (existed)
             Handler-->>Network: Response{Status::Ok} / {Status::NotFound}
@@ -169,7 +174,7 @@ sequenceDiagram
 
 ## 5. Storage Engine Concurrency & Safety
 
-The storage engine provides in-memory key-value operations with full thread safety:
+The storage engine serializes every operation on its Write-Ahead Log and MemTable with a single mutex (details in [storage.md](storage.md)):
 
 ```mermaid
 flowchart LR
@@ -178,13 +183,16 @@ flowchart LR
     Worker3["Worker Thread 3 (DELETE b)"] --> Lock
 
     Lock --> SafeAccess["Serialized Access"]
-    SafeAccess --> Map["std::unordered_map<std::string, std::string>"]
+    SafeAccess --> WAL["Write-Ahead Log (writes only)"]
+    SafeAccess --> MemTable["MemTable (sorted map + tombstones)"]
 ```
 
 ### Concurrency Guarantees:
 - **Mutual Exclusion:** A single `std::mutex` guards all insertions, updates, lookups, and deletions.
 - **Race Freedom:** Multiple client worker threads can execute concurrent `GET`, `SET`, and `DELETE` commands simultaneously without race conditions or partial read hazards.
 - **Exception Safety:** Uses RAII (`std::lock_guard`) so the mutex is automatically released even if an unexpected exception occurs.
+- **Consistent Ordering:** The WAL append and the MemTable update happen under the same lock, so the WAL's record order always matches the order the MemTable applied the writes, and recovery rebuilds exactly the state that was being served.
+- **Known Limitation:** A write holds the lock while its WAL record is `fdatasync()`ed, so concurrent reads wait behind disk syncs (see [storage.md](storage.md#7-concurrency)).
 
 ---
 
