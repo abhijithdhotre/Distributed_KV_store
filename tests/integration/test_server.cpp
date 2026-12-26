@@ -7,6 +7,7 @@
 
 #include "network/server.hpp"
 #include "network/socket_io.hpp"
+#include "support/storage_test_utils.hpp"
 
 using namespace kv::network;
 
@@ -153,9 +154,11 @@ TEST_F(ServerIntegrationTest, ClientAbruptDisconnectDoesNotCrashServer) {
     LineReader reader(4096);
     std::string resp;
 
-    ASSERT_TRUE(send_all(sock.get(), "GET temp_k\n"));
-    ASSERT_EQ(reader.next_line(sock.get(), resp), LineReader::Status::Line);
-    EXPECT_EQ(resp, "temp_v");
+    // Other threads serve the connections above, so their writes may take a moment to appear.
+    EXPECT_TRUE(kv::test::eventually([&] {
+        return send_all(sock.get(), "GET temp_k\n") &&
+               reader.next_line(sock.get(), resp) == LineReader::Status::Line && resp == "temp_v";
+    })) << "last response: " << resp;
 }
 
 TEST_F(ServerIntegrationTest, GracefulStopWithIdleClients) {
