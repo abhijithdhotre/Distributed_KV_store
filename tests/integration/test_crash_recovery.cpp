@@ -23,7 +23,6 @@ protected:
         dir_ = base / ("kv_crash_test_" + std::to_string(::getpid()) + "_" +
                        std::to_string(counter_++));
         std::filesystem::create_directories(dir_);
-        wal_path_ = (dir_ / "server.wal").string();
     }
 
     void TearDown() override {
@@ -35,13 +34,11 @@ protected:
         ServerConfig cfg;
         cfg.host = "127.0.0.1";
         cfg.port = 0;
-        cfg.wal_path = wal_path_;
-        cfg.wal_sync_policy = SyncPolicy::EveryWrite;
+        cfg.storage.data_dir = dir_;
         return cfg;
     }
 
     std::filesystem::path dir_;
-    std::string wal_path_;
     static inline int counter_ = 0;
 };
 
@@ -66,7 +63,7 @@ TEST_F(CrashRecoveryTest, PersistsAndRecoversStateAcrossServerRestarts) {
         server1.stop();
     }
 
-    // 2. Start server instance #2 on the same WAL file and verify state via Text & Binary protocols
+    // 2. Start server instance #2 on the same data directory and verify state via Text & Binary protocols
     {
         Server server2(make_config());
         server2.start();
@@ -183,7 +180,7 @@ TEST_F(CrashRecoveryTest, RecoversFromTornWriteAndContinuesServing) {
 
     // 2. Append corrupted/incomplete bytes to the end of the WAL file (simulating mid-write power loss)
     {
-        int fd = ::open(wal_path_.c_str(), O_WRONLY | O_APPEND);
+        int fd = ::open(wal_path(dir_, 1).c_str(), O_WRONLY | O_APPEND);
         ASSERT_GE(fd, 0);
         const char torn_bytes[] = "\x12\x34\x56\x78\x01\x00\x00\x00\x10\x00\x00\x00\x10half_key";
         ASSERT_GT(::write(fd, torn_bytes, sizeof(torn_bytes) - 1), 0);

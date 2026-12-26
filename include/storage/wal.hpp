@@ -121,6 +121,9 @@ public:
     const std::filesystem::path& path() const noexcept { return path_; }
     std::uint64_t file_size() const;
 
+    // End of the last complete record. Same as file_size() once replayed, without a system call.
+    std::uint64_t size() const noexcept { return end_offset_; }
+
 private:
     void append_record(std::span<const std::uint8_t> bytes);
     void rollback_failed_append() noexcept;

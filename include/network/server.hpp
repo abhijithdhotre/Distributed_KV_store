@@ -21,8 +21,7 @@ struct ServerConfig {
     std::uint16_t port = 9000;                // 0 = let the OS pick a free port (see Server::port()).
     std::size_t max_connections = 1024;       // Further clients receive "ERROR: Server busy".
     std::size_t max_line_bytes = 64 * 1024;   // Longer request lines close the connection.
-    std::string wal_path = "";                // Optional Write-Ahead Log path (empty = in-memory only).
-    storage::SyncPolicy wal_sync_policy = storage::SyncPolicy::EveryWrite;
+    storage::StorageOptions storage = {};     // Without a data_dir, data is kept in memory only.
 };
 
 // TCP front end for the key-value store (Phase 1: text protocol,

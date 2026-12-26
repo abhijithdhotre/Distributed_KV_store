@@ -66,3 +66,17 @@ TEST(StorageEngineTest, ConcurrentOperations) {
     // Half of the keys were deleted
     EXPECT_EQ(engine.size(), (kThreads * kOpsPerThread) / 2);
 }
+
+TEST(StorageEngineTest, MemoryOnlyEngineNeverFlushes) {
+    StorageOptions options;
+    options.memtable_bytes = 1;
+    StorageEngine engine(options);
+    EXPECT_FALSE(engine.is_persistent());
+    for (int i = 0; i < 100; ++i) {
+        engine.set(std::to_string(i), "v");
+    }
+    engine.flush();
+    engine.sync();
+    EXPECT_EQ(engine.sstable_count(), 0U);
+    EXPECT_EQ(engine.size(), 100U);
+}

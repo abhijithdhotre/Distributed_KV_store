@@ -1,7 +1,11 @@
+#include <charconv>
 #include <csignal>
+#include <cstddef>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 #include "network/server.hpp"
 #include "network/socket_io.hpp"
@@ -11,11 +15,23 @@ namespace {
 void print_usage(const char* prog) {
     std::cout << "Usage: " << prog << " [options]\n"
               << "Options:\n"
-              << "  --host <ip>    Bind host address (default: 127.0.0.1)\n"
-              << "  --port <port>  Bind port number (default: 9000, 1-65535)\n"
-              << "  --wal <path>   Write-Ahead Log file path (default: data/kv.wal)\n"
-              << "  --no-wal       Run purely in-memory without WAL persistence\n"
-              << "  --help, -h     Show this help message\n";
+              << "  --host <ip>        Bind host address (default: 127.0.0.1)\n"
+              << "  --port <port>      Bind port number (default: 9000, 1-65535)\n"
+              << "  --data-dir <dir>   Directory for the WAL and SSTables (default: data)\n"
+              << "  --memtable-mb <n>  Write the MemTable to an SSTable at this size\n"
+              << "                     (default: 64, 1-65536); memory use is about twice this\n"
+              << "  --no-wal           Run purely in-memory without persistence\n"
+              << "  --help, -h         Show this help message\n";
+}
+
+std::optional<std::size_t> parse_memtable_mb(std::string_view text) {
+    std::size_t megabytes = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), megabytes);
+    if (ec != std::errc() || end != text.data() + text.size() || megabytes < 1 ||
+        megabytes > 65536) {
+        return std::nullopt;
+    }
+    return megabytes;
 }
 
 }  // namespace
@@ -32,7 +48,7 @@ int main(int argc, char* argv[]) {
     pthread_sigmask(SIG_BLOCK, &sigset, nullptr);
 
     kv::network::ServerConfig config;
-    config.wal_path = "data/kv.wal";
+    config.storage.data_dir = "data";
 
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
@@ -56,14 +72,30 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             config.port = *port_opt;
-        } else if (arg == "--wal") {
-            if (i + 1 >= argc) {
-                std::cerr << "Error: --wal requires a file path\n";
+        } else if (arg == "--data-dir") {
+            if (i + 1 >= argc || std::string_view(argv[i + 1]).empty()) {
+                std::cerr << "Error: --data-dir requires a directory\n";
                 return 1;
             }
-            config.wal_path = argv[++i];
+            config.storage.data_dir = argv[++i];
+        } else if (arg == "--memtable-mb") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --memtable-mb requires an argument\n";
+                return 1;
+            }
+            const auto megabytes = parse_memtable_mb(argv[++i]);
+            if (!megabytes.has_value()) {
+                std::cerr << "Error: Invalid MemTable size: " << argv[i] << " (must be 1-65536)\n";
+                return 1;
+            }
+            config.storage.memtable_bytes = *megabytes * 1024 * 1024;
+        } else if (arg == "--wal") {
+            std::cerr << "Error: --wal was replaced by --data-dir <dir>, which holds the WAL and the "
+                         "SSTables.\nTo keep the data of an existing WAL, name it kv.wal inside that "
+                         "directory.\n";
+            return 1;
         } else if (arg == "--no-wal") {
-            config.wal_path.clear();
+            config.storage.data_dir.clear();
         } else {
             // Positional port for backwards compatibility
             auto port_opt = kv::network::parse_port(arg);
