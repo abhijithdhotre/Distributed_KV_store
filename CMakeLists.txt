@@ -28,6 +28,8 @@ add_library(kvcore STATIC
     src/storage/file_io.cpp
     src/storage/wal.cpp
     src/storage/memtable.cpp
+    src/storage/bloom_filter.cpp
+    src/storage/sstable.cpp
     src/storage/storage_engine.cpp
     src/network/text_protocol.cpp
     src/network/binary_protocol.cpp
