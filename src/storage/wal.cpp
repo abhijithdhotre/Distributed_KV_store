@@ -1,8 +1,6 @@
 #include "storage/wal.hpp"
 
-#include <arpa/inet.h>
 #include <fcntl.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -11,25 +9,12 @@
 #include <system_error>
 #include <utility>
 
+#include "common/byte_order.hpp"
 #include "common/crc32.hpp"
+#include "storage/file_io.hpp"
 
 namespace kv {
 namespace storage {
-
-namespace {
-
-inline void write_u32_be(std::uint8_t* dst, std::uint32_t val) noexcept {
-    std::uint32_t be = htonl(val);
-    std::memcpy(dst, &be, sizeof(be));
-}
-
-inline std::uint32_t read_u32_be(const std::uint8_t* src) noexcept {
-    std::uint32_t be = 0;
-    std::memcpy(&be, src, sizeof(be));
-    return ntohl(be);
-}
-
-}  // namespace
 
 std::vector<std::uint8_t> encode_wal_record(WalRecordType type,
                                             std::string_view key,
@@ -135,25 +120,18 @@ Wal::Wal(const std::filesystem::path& path, SyncPolicy policy)
     if (path_.empty()) {
         throw std::invalid_argument("WAL path cannot be empty");
     }
-    if (path_.has_parent_path() && !path_.parent_path().empty()) {
-        std::filesystem::create_directories(path_.parent_path());
-    }
+    create_directories_durably(parent_directory(path_));
 
-    fd_ = ::open(path_.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
-    if (fd_ < 0) {
-        throw std::system_error(errno, std::generic_category(),
-                                "Failed to open WAL file: " + path_.string());
-    }
-
-    struct stat st{};
-    if (::fstat(fd_, &st) < 0) {
-        int err = errno;
-        close_fd();
-        throw std::system_error(err, std::generic_category(), "fstat() failed on WAL file");
+    UniqueFd fd = open_file(path_, O_CREAT | O_RDWR);
+    if (std::filesystem::is_regular_file(path_)) {
+        // A new file is only reachable after a power cut once its directory entry is on disk.
+        // Done for existing files too: the process that created this one may have died first.
+        sync_directory(parent_directory(path_));
     }
     // Existing contents are untrusted until replay() validates them: the tail may be torn.
-    end_offset_ = static_cast<std::uint64_t>(st.st_size);
+    end_offset_ = storage::file_size(fd.get(), path_);
     needs_replay_ = end_offset_ > 0;
+    fd_ = fd.release();
 }
 
 Wal::~Wal() {
@@ -197,21 +175,13 @@ void Wal::append_record(std::span<const std::uint8_t> bytes) {
         throw std::logic_error("WAL must be replayed before appending to an existing log");
     }
 
-    // pwrite() at an explicit offset, so the position never depends on what a failed
-    // write may have left behind.
-    std::size_t written = 0;
-    while (written < bytes.size()) {
-        ssize_t n = ::pwrite(fd_, bytes.data() + written, bytes.size() - written,
-                             static_cast<off_t>(end_offset_ + written));
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            const int err = errno;
-            rollback_failed_append();
-            throw std::system_error(err, std::generic_category(), "Failed to write to WAL file");
-        }
-        written += static_cast<std::size_t>(n);
+    // Written at an explicit offset, so the position never depends on what a failed write may
+    // have left behind.
+    try {
+        write_all_at(fd_, bytes, end_offset_, path_);
+    } catch (...) {
+        rollback_failed_append();
+        throw;
     }
     end_offset_ += bytes.size();
 
@@ -258,33 +228,9 @@ void Wal::sync() {
     }
 }
 
-std::size_t Wal::replay(const std::function<void(const WalRecord&)>& apply_fn) {
-    const std::uint64_t total_bytes = file_size();
-    if (total_bytes == 0) {
-        end_offset_ = 0;
-        needs_replay_ = false;
-        return 0;
-    }
-
-    std::vector<std::uint8_t> contents(static_cast<std::size_t>(total_bytes));
-    std::size_t read_total = 0;
-    while (read_total < contents.size()) {
-        ssize_t n = ::pread(fd_,
-                            contents.data() + read_total,
-                            contents.size() - read_total,
-                            static_cast<off_t>(read_total));
-        if (n == 0) {
-            break;
-        }
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            throw std::system_error(errno, std::generic_category(), "pread() failed on WAL replay");
-        }
-        read_total += static_cast<std::size_t>(n);
-    }
-    contents.resize(read_total);
+std::size_t Wal::replay(const std::function<void(const WalRecord&)>& apply_fn, InvalidTail tail) {
+    std::vector<std::uint8_t> contents(static_cast<std::size_t>(file_size()));
+    read_exact_at(fd_, contents, 0, path_);
 
     std::size_t offset = 0;
     std::size_t records_replayed = 0;
@@ -298,6 +244,9 @@ std::size_t Wal::replay(const std::function<void(const WalRecord&)>& apply_fn) {
             }
             offset += dec.bytes_consumed;
             ++records_replayed;
+        } else if (tail == InvalidTail::Reject) {
+            throw std::runtime_error("Corrupted record at offset " + std::to_string(offset) +
+                                     " of " + path_.string());
         } else {
             // A torn write or corrupted record was found at `offset`.
             // Truncate the WAL back to the last valid record boundary so future appends
@@ -306,10 +255,13 @@ std::size_t Wal::replay(const std::function<void(const WalRecord&)>& apply_fn) {
                 throw std::system_error(errno, std::generic_category(),
                                         "ftruncate() failed while repairing torn WAL record");
             }
-            sync();
             break;
         }
     }
+
+    // The process that wrote these records may have died before syncing them. They are about to
+    // be served to clients, so make sure a power cut can't take them away again.
+    sync();
 
     // `offset` is now the end of the last valid record (any torn tail was truncated).
     end_offset_ = offset;
@@ -317,21 +269,8 @@ std::size_t Wal::replay(const std::function<void(const WalRecord&)>& apply_fn) {
     return records_replayed;
 }
 
-void Wal::clear() {
-    if (::ftruncate(fd_, 0) < 0) {
-        throw std::system_error(errno, std::generic_category(), "ftruncate(0) failed on WAL");
-    }
-    end_offset_ = 0;
-    needs_replay_ = false;
-    sync();
-}
-
 std::uint64_t Wal::file_size() const {
-    struct stat st{};
-    if (::fstat(fd_, &st) < 0) {
-        throw std::system_error(errno, std::generic_category(), "fstat() failed on WAL");
-    }
-    return static_cast<std::uint64_t>(st.st_size);
+    return storage::file_size(fd_, path_);
 }
 
 }  // namespace storage

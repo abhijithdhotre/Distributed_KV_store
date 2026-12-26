@@ -61,6 +61,13 @@ std::vector<std::uint8_t> encode_wal_record(const WalRecord& record);
 // Decodes a single WAL record from the front of `buffer` and verifies its CRC32 checksum.
 WalDecodeResult decode_wal_record(std::span<const std::uint8_t> buffer);
 
+// What replay() does when it reaches a record that is incomplete or fails its checksum.
+enum class InvalidTail {
+    Truncate,  // Cut the log there. Right for the newest log, whose last write may be torn.
+    Reject     // Throw. Right for a log that was synced and then followed by a newer one: there,
+               // an invalid record means corruption, and cutting it off would lose good data.
+};
+
 // Write-Ahead Log managing durable append-only persistence and crash recovery.
 // Note: Thread synchronization is managed by the owning StorageEngine.
 //
@@ -99,14 +106,13 @@ public:
 
     // Reads the WAL from offset 0, verifies CRC32 checksums, and invokes `apply_fn`
     // for each valid record in order.
-    // If a torn/corrupted record is encountered at the tail (e.g. from a sudden power
-    // cut or SIGKILL mid-write), truncates the file back to the last valid record boundary.
+    // If a torn/corrupted record is encountered (e.g. from a sudden power cut or SIGKILL
+    // mid-write), truncates the file back to the last valid record boundary, or throws
+    // std::runtime_error without changing the file, depending on `tail`.
     // Must be called before appending to a WAL that was non-empty when opened.
     // Returns the number of valid records replayed.
-    std::size_t replay(const std::function<void(const WalRecord&)>& apply_fn);
-
-    // Truncates the WAL to 0 bytes (used when flushing MemTable to SSTables in later phases).
-    void clear();
+    std::size_t replay(const std::function<void(const WalRecord&)>& apply_fn,
+                       InvalidTail tail = InvalidTail::Truncate);
 
     // True once an I/O failure has left the log in a state that further appends could
     // corrupt. A failed WAL rejects every append; restart the process to recover.

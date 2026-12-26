@@ -14,7 +14,9 @@ add_executable(unit_tests
     unit/test_memtable.cpp
     unit/test_request_handler.cpp
     unit/test_wal.cpp
+    unit/test_file_io.cpp
 )
+target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(unit_tests PRIVATE kvcore GTest::gtest_main)
 add_test(NAME unit_tests COMMAND unit_tests)
 
@@ -23,5 +25,6 @@ add_executable(integration_tests
     integration/test_binary_server.cpp
     integration/test_crash_recovery.cpp
 )
+target_include_directories(integration_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(integration_tests PRIVATE kvcore GTest::gtest_main)
 add_test(NAME integration_tests COMMAND integration_tests)

@@ -1,10 +1,8 @@
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
-#include <sys/resource.h>
 #include <unistd.h>
 
-#include <csignal>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -19,65 +17,14 @@
 #include "common/crc32.hpp"
 #include "storage/storage_engine.hpp"
 #include "storage/wal.hpp"
+#include "support/storage_test_utils.hpp"
 
 using namespace kv;
 using namespace kv::storage;
+using kv::test::ScopedFileSizeLimit;
+using kv::test::TempDir;
 
 namespace {
-
-class TempWalDir {
-public:
-    TempWalDir() {
-        auto base = std::filesystem::temp_directory_path();
-        dir_ = base / ("kv_wal_test_" + std::to_string(::getpid()) + "_" +
-                       std::to_string(counter_++));
-        std::filesystem::create_directories(dir_);
-    }
-
-    ~TempWalDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(dir_, ec);
-    }
-
-    std::filesystem::path file(const std::string& name = "test.wal") const {
-        return dir_ / name;
-    }
-
-private:
-    std::filesystem::path dir_;
-    static inline int counter_ = 0;
-};
-
-// Simulates a full disk: lowers this process's maximum file size (RLIMIT_FSIZE) while in scope.
-// A write that crosses the limit is cut short by the kernel and the retry fails with EFBIG,
-// leaving a genuinely partial record in the file -- the same state a full disk produces.
-class ScopedFileSizeLimit {
-public:
-    explicit ScopedFileSizeLimit(std::uint64_t max_bytes) {
-        // Exceeding the limit raises SIGXFSZ, which kills the process unless ignored.
-        old_handler_ = std::signal(SIGXFSZ, SIG_IGN);
-        if (::getrlimit(RLIMIT_FSIZE, &old_limit_) != 0) {
-            throw std::system_error(errno, std::generic_category(), "getrlimit(RLIMIT_FSIZE)");
-        }
-        rlimit lowered = old_limit_;
-        lowered.rlim_cur = static_cast<rlim_t>(max_bytes);
-        if (::setrlimit(RLIMIT_FSIZE, &lowered) != 0) {
-            throw std::system_error(errno, std::generic_category(), "setrlimit(RLIMIT_FSIZE)");
-        }
-    }
-
-    ~ScopedFileSizeLimit() {
-        ::setrlimit(RLIMIT_FSIZE, &old_limit_);
-        std::signal(SIGXFSZ, old_handler_);
-    }
-
-    ScopedFileSizeLimit(const ScopedFileSizeLimit&) = delete;
-    ScopedFileSizeLimit& operator=(const ScopedFileSizeLimit&) = delete;
-
-private:
-    rlimit old_limit_{};
-    void (*old_handler_)(int) = SIG_DFL;
-};
 
 std::vector<WalRecord> replay_all(const std::filesystem::path& path) {
     Wal wal(path);
@@ -162,7 +109,7 @@ TEST(WalCodecTest, HandlesPartialRecords) {
 }
 
 TEST(WalTest, AppendAndReplaySequence) {
-    TempWalDir tmp;
+    TempDir tmp;
     auto wal_path = tmp.file();
 
     {
@@ -200,7 +147,7 @@ TEST(WalTest, AppendAndReplaySequence) {
 }
 
 TEST(WalTest, TornWriteAtTailIsTruncatedAndHealed) {
-    TempWalDir tmp;
+    TempDir tmp;
     auto wal_path = tmp.file();
 
     std::uint64_t valid_size = 0;
@@ -248,7 +195,7 @@ TEST(WalTest, TornWriteAtTailIsTruncatedAndHealed) {
 }
 
 TEST(WalTest, FailedAppendIsRolledBackSoLaterAppendsSurviveRestart) {
-    TempWalDir tmp;
+    TempDir tmp;
     auto wal_path = tmp.file();
 
     {
@@ -310,7 +257,7 @@ TEST(WalTest, RejectsAppendsAfterSyncFailure) {
 }
 
 TEST(WalTest, RejectsAppendToExistingLogUntilReplayed) {
-    TempWalDir tmp;
+    TempDir tmp;
     auto wal_path = tmp.file();
     {
         Wal wal(wal_path);
@@ -326,8 +273,25 @@ TEST(WalTest, RejectsAppendToExistingLogUntilReplayed) {
     EXPECT_EQ(replay_all(wal_path).size(), 2U);
 }
 
+TEST(WalTest, StrictReplayRejectsAnInvalidRecordAndLeavesTheFileAlone) {
+    TempDir tmp;
+    auto wal_path = tmp.file();
+    {
+        Wal wal(wal_path);
+        wal.append_set("A", "10");
+        wal.append_set("B", "20");
+    }
+    EXPECT_EQ(Wal(wal_path).replay([](const WalRecord&) {}, InvalidTail::Reject), 2U);
+
+    const auto valid_size = std::filesystem::file_size(wal_path);
+    std::filesystem::resize_file(wal_path, valid_size - 1);
+    EXPECT_THROW(Wal(wal_path).replay([](const WalRecord&) {}, InvalidTail::Reject),
+                 std::runtime_error);
+    EXPECT_EQ(std::filesystem::file_size(wal_path), valid_size - 1);
+}
+
 TEST(StorageEngineWalTest, ReconstructsStateAcrossRestarts) {
-    TempWalDir tmp;
+    TempDir tmp;
     auto wal_path = tmp.file();
 
     {
@@ -360,7 +324,7 @@ TEST(StorageEngineWalTest, ReconstructsStateAcrossRestarts) {
 }
 
 TEST(StorageEngineWalTest, FailedWriteIsNotAppliedAndLaterWritesSurviveRestart) {
-    TempWalDir tmp;
+    TempDir tmp;
     auto wal_path = tmp.file();
 
     {
@@ -411,7 +375,7 @@ namespace {
 }  // namespace
 
 TEST(StorageEngineWalTest, RandomOperationsMatchReferenceModelAcrossRestarts) {
-    TempWalDir tmp;
+    TempDir tmp;
     auto wal_path = tmp.file();
 
     // Few keys and values, so overwrites, deletes and re-creations happen constantly.

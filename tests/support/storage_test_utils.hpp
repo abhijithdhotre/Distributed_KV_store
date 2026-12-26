@@ -1,0 +1,74 @@
+#pragma once
+
+#include <sys/resource.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <csignal>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <system_error>
+
+namespace kv {
+namespace test {
+
+// A fresh directory, deleted with everything in it when the object goes away.
+class TempDir {
+public:
+    TempDir() {
+        auto base = std::filesystem::temp_directory_path();
+        dir_ = base / ("kv_test_" + std::to_string(::getpid()) + "_" +
+                       std::to_string(counter_++));
+        std::filesystem::create_directories(dir_);
+    }
+
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir_, ec);
+    }
+
+    const std::filesystem::path& path() const { return dir_; }
+
+    std::filesystem::path file(const std::string& name = "test.wal") const {
+        return dir_ / name;
+    }
+
+private:
+    std::filesystem::path dir_;
+    static inline int counter_ = 0;
+};
+
+// Simulates a full disk: lowers this process's maximum file size (RLIMIT_FSIZE) while in scope.
+// A write that crosses the limit is cut short by the kernel and the retry fails with EFBIG,
+// leaving a genuinely partial record in the file -- the same state a full disk produces.
+class ScopedFileSizeLimit {
+public:
+    explicit ScopedFileSizeLimit(std::uint64_t max_bytes) {
+        // Exceeding the limit raises SIGXFSZ, which kills the process unless ignored.
+        old_handler_ = std::signal(SIGXFSZ, SIG_IGN);
+        if (::getrlimit(RLIMIT_FSIZE, &old_limit_) != 0) {
+            throw std::system_error(errno, std::generic_category(), "getrlimit(RLIMIT_FSIZE)");
+        }
+        rlimit lowered = old_limit_;
+        lowered.rlim_cur = static_cast<rlim_t>(max_bytes);
+        if (::setrlimit(RLIMIT_FSIZE, &lowered) != 0) {
+            throw std::system_error(errno, std::generic_category(), "setrlimit(RLIMIT_FSIZE)");
+        }
+    }
+
+    ~ScopedFileSizeLimit() {
+        ::setrlimit(RLIMIT_FSIZE, &old_limit_);
+        std::signal(SIGXFSZ, old_handler_);
+    }
+
+    ScopedFileSizeLimit(const ScopedFileSizeLimit&) = delete;
+    ScopedFileSizeLimit& operator=(const ScopedFileSizeLimit&) = delete;
+
+private:
+    rlimit old_limit_{};
+    void (*old_handler_)(int) = SIG_DFL;
+};
+
+}  // namespace test
+}  // namespace kv

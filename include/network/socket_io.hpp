@@ -8,40 +8,13 @@
 #include <string_view>
 #include <vector>
 
+#include "common/unique_fd.hpp"
 #include "network/binary_protocol.hpp"
 
 namespace kv {
 namespace network {
 
-// Move-only owner of a file descriptor; closes it on destruction.
-class UniqueFd {
-public:
-    UniqueFd() = default;
-    explicit UniqueFd(int fd) : fd_(fd) {}
-    ~UniqueFd() { reset(); }
-
-    UniqueFd(const UniqueFd&) = delete;
-    UniqueFd& operator=(const UniqueFd&) = delete;
-    UniqueFd(UniqueFd&& other) noexcept : fd_(other.release()) {}
-    UniqueFd& operator=(UniqueFd&& other) noexcept {
-        if (this != &other) {
-            reset(other.release());
-        }
-        return *this;
-    }
-
-    int get() const { return fd_; }
-    bool valid() const { return fd_ >= 0; }
-    int release() {
-        int fd = fd_;
-        fd_ = -1;
-        return fd;
-    }
-    void reset(int fd = -1);
-
-private:
-    int fd_ = -1;
-};
+using kv::UniqueFd;
 
 // Writes all of `data` to `fd`, retrying on partial writes and EINTR.
 // Never raises SIGPIPE (uses MSG_NOSIGNAL). Returns false on any socket error.

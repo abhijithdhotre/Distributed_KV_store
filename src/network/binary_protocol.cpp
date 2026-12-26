@@ -1,36 +1,11 @@
 #include "network/binary_protocol.hpp"
 
-#include <arpa/inet.h>
 #include <cstring>
+
+#include "common/byte_order.hpp"
 
 namespace kv {
 namespace network {
-
-namespace {
-
-inline void write_u16_be(std::uint8_t* dst, std::uint16_t val) {
-    std::uint16_t be = htons(val);
-    std::memcpy(dst, &be, sizeof(be));
-}
-
-inline void write_u32_be(std::uint8_t* dst, std::uint32_t val) {
-    std::uint32_t be = htonl(val);
-    std::memcpy(dst, &be, sizeof(be));
-}
-
-inline std::uint16_t read_u16_be(const std::uint8_t* src) {
-    std::uint16_t be;
-    std::memcpy(&be, src, sizeof(be));
-    return ntohs(be);
-}
-
-inline std::uint32_t read_u32_be(const std::uint8_t* src) {
-    std::uint32_t be;
-    std::memcpy(&be, src, sizeof(be));
-    return ntohl(be);
-}
-
-}  // namespace
 
 std::vector<std::uint8_t> encode_request(const BinaryRequest& req) {
     std::size_t total_size = kBinaryHeaderSize + req.key.size() + req.value.size();
