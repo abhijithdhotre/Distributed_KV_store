@@ -4,7 +4,7 @@ A high-performance, crash-resilient key-value storage system written in modern *
 
 ---
 
-## Features (Phases 1–4)
+## Features (Phases 1–5)
 
 ### Phase 1 — Core Engine & Concurrent TCP Server
 - **Multi-Threaded Networking:** Concurrent TCP server with per-connection worker threads, active connection tracking (up to 1,024 concurrent clients), and background worker reaping.
@@ -24,11 +24,18 @@ A high-performance, crash-resilient key-value storage system written in modern *
 - **Failed-Write Rollback & Fail-Stop:** Every append starts exactly at the end of the last complete record. If a write fails partway (e.g., disk full), the partial record is truncated away and the client receives an error, so later writes stay reachable by replay. If that rollback fails, or `fdatasync()` fails (leaving the on-disk state unknown), the WAL refuses all further writes until the server is restarted, instead of acknowledging writes that recovery would discard.
 
 ### Phase 4 — Sorted MemTable & Tombstones
-- **Sorted MemTable:** The in-memory hash map is replaced by a `MemTable` (`std::map` with transparent `std::less<>` lookups) that keeps keys in unsigned byte order (`memcmp` order) — the order on-disk SSTables will use in Phase 5.
-- **Tombstones:** `DELETE` records a tombstone instead of erasing the key, so a deleted key stays hidden once older data lives on disk. An empty value remains a real value, distinct from a deletion.
+- **Sorted MemTable:** The in-memory hash map is replaced by a `MemTable` (`std::map` with transparent `std::less<>` lookups) that keeps keys in unsigned byte order (`memcmp` order) — the order on-disk SSTables use.
+- **Tombstones:** `DELETE` records a tombstone instead of erasing the key, so a deleted key stays hidden while older SSTables still hold its value. An empty value remains a real value, distinct from a deletion.
 - **Three-Way Lookups:** Lookups report `Found`, `Deleted`, or `Absent`, so a read can stop at a tombstone instead of falling through to older data.
-- **Memory Accounting:** The MemTable tracks its approximate footprint (key + value + per-entry overhead), which Phase 5 will use to decide when to flush to disk.
+- **Memory Accounting:** The MemTable tracks its approximate footprint (key + value + per-entry overhead), which decides when it is flushed to disk.
 - **WAL and Memory Always Agree:** Each write reaches the MemTable only after its WAL record is written, under one mutex, and the in-memory step cannot fail halfway — so memory always matches what recovery would rebuild.
+
+### Phase 5 — SSTables, Background Flush & Bounded Recovery
+- **Data Larger Than RAM:** A full MemTable is written to an immutable, sorted SSTable by a background thread while a new MemTable keeps serving clients.
+- **Bounded Recovery:** Each MemTable has its own WAL, deleted once the SSTable is safely on disk. A restart replays at most about two MemTables of log, however many writes there have been.
+- **Fast Lookups on Disk:** Each SSTable keeps a block index and a Bloom filter in memory, so a lookup reads at most one 4 KiB block per file, and usually none for files that do not hold the key.
+- **Crash-Safe Commits:** An atomically replaced, checksummed manifest records which files make up the database. Tests kill the process with `SIGKILL` at every step of a flush and at random moments under load.
+- **No Silent Data Loss:** Every byte of an SSTable is covered by a checksum. Damage is reported as an error, never answered with an older value.
 
 ---
 
@@ -39,31 +46,39 @@ Distributed_KV_store/
 ├── apps/
 │   ├── server.cpp                  # kv_server entrypoint & CLI parser
 │   ├── client.cpp                  # Interactive CLI client (binary & text modes)
-│   └── benchmark.cpp               # Multi-threaded latency & throughput benchmark
+│   ├── benchmark.cpp               # Multi-threaded latency & throughput benchmark
+│   └── storage_benchmark.cpp       # Storage engine benchmark (no network)
 ├── include/
 │   ├── common/
+│   │   ├── byte_order.hpp          # Big-endian encoding for the wire and disk formats
 │   │   ├── command.hpp             # Normalized Command & Response types
-│   │   └── crc32.hpp               # IEEE 802.3 CRC32 checksum interface
+│   │   ├── crc32.hpp               # IEEE 802.3 CRC32 checksum interface
+│   │   └── unique_fd.hpp           # RAII file descriptor
 │   ├── network/
 │   │   ├── binary_protocol.hpp     # 16-byte binary header codec & BinaryFramer
 │   │   ├── text_protocol.hpp       # Newline-delimited parser & LineReader
-│   │   ├── socket_io.hpp           # RAII UniqueFd, send_all, and TCP helpers
+│   │   ├── socket_io.hpp           # send_all, stream framing, and TCP helpers
 │   │   └── server.hpp              # Multi-threaded TCP server & connection manager
 │   ├── server/
 │   │   └── request_handler.hpp     # Protocol-agnostic command dispatcher
 │   └── storage/
+│       ├── bloom_filter.hpp        # Filter that skips SSTables without the key
+│       ├── data_directory.hpp      # File names, directory lock & manifest
+│       ├── file_io.hpp             # File reads, writes, fsync & atomic replacement
 │       ├── memtable.hpp            # Sorted MemTable with tombstones & memory accounting
-│       ├── storage_engine.hpp      # Thread-safe KV engine: WAL + MemTable
+│       ├── sstable.hpp             # Immutable sorted file: builder & reader
+│       ├── storage_engine.hpp      # Thread-safe KV engine: WAL, MemTables, SSTables & flushing
 │       └── wal.hpp                 # Append-only Write-Ahead Log & replay engine
 ├── src/                            # Core library (kvcore) implementations
 ├── tests/
-│   ├── unit/                       # Unit tests (Text/Binary protocol, Storage, MemTable, Handler, WAL)
-│   └── integration/                # End-to-end server & SIGKILL crash recovery tests
+│   ├── unit/                       # Unit tests (protocols, handler, WAL, MemTable, SSTable, manifest, engine)
+│   ├── integration/                # End-to-end server & SIGKILL crash recovery tests
+│   └── support/                    # Shared test helpers
 ├── scripts/
 │   └── interactive_demo.py         # Visual hex-dump & protocol comparison walkthrough
 └── docs/
     ├── protocols.md                # Binary & Text protocol specifications
-    ├── storage.md                  # WAL, MemTable, recovery & Phase 5 design notes
+    ├── storage.md                  # WAL, MemTable, SSTables, recovery & Phase 6 design notes
     └── system_workflow.md          # Architecture & lifecycle sequence diagrams
 ```
 
@@ -105,6 +120,7 @@ cmake -S . -B build/tsan -DCMAKE_BUILD_TYPE=Debug -DKV_SANITIZE=thread
 cmake --build build/tsan -j
 ctest --test-dir build/tsan --output-on-failure
 ```
+If ThreadSanitizer stops with `unexpected memory mapping`, the kernel randomizes addresses more than it supports. Run the tests with `setarch -R ctest ...` instead.
 
 ---
 
@@ -112,17 +128,18 @@ ctest --test-dir build/tsan --output-on-failure
 
 ### 1. Starting the Server (`kv_server`)
 ```bash
-# Start with default WAL persistence (data/kv.wal)
-./build/release/kv_server --host 127.0.0.1 --port 9000 --wal data/kv.wal
+# Start with persistence in the default directory (data/)
+./build/release/kv_server --host 127.0.0.1 --port 9000 --data-dir data
 
-# Start purely in-memory (disable WAL persistence)
+# Start purely in-memory (nothing is written to disk)
 ./build/release/kv_server --host 127.0.0.1 --port 9000 --no-wal
 ```
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `--host <ip>` | `127.0.0.1` | Bind IPv4 address |
 | `--port <port>` | `9000` | Bind TCP port (`1–65535`) |
-| `--wal <path>` | `data/kv.wal` | Path to the Write-Ahead Log file |
+| `--data-dir <dir>` | `data` | Directory for the WAL and SSTables. A `kv.wal` from an earlier version in it is adopted |
+| `--memtable-mb <n>` | `64` | Write the MemTable to an SSTable at this size; memory use is about twice this |
 | `--no-wal` | *off* | Run purely in-memory without disk persistence |
 
 ### 2. Interactive Client (`kv_client`)
@@ -153,7 +170,13 @@ Measures throughput (`req/sec`) and latency percentiles (`Average`, `p50`, `p90`
   --value-size 64
 ```
 
-### 4. Interactive Protocol Demo
+### 4. Storage Benchmark (`kv_storage_benchmark`)
+Measures the storage engine without the network: lookups in memory and in SSTables, write latency during flushes, and restart time. The directory must be empty or new:
+```bash
+./build/release/kv_storage_benchmark /var/tmp/kv_bench
+```
+
+### 5. Interactive Protocol Demo
 To inspect raw wire packets (hex dumps), protocol autodetection, and binary-safety comparisons:
 ```bash
 python3 scripts/interactive_demo.py
@@ -164,4 +187,4 @@ python3 scripts/interactive_demo.py
 ## Documentation
 - [**Protocol Architecture & Packet Specification**](docs/protocols.md) — Detailed wire layouts, framing state machines, and socket I/O mechanics.
 - [**System Architecture & End-to-End Workflow**](docs/system_workflow.md) — Threading model, request execution pipeline, and graceful shutdown sequence.
-- [**Storage Engine**](docs/storage.md) — Write and read paths, the MemTable and tombstones, WAL failure handling, recovery, and design notes for Phase 5.
+- [**Storage Engine**](docs/storage.md) — Write and read paths, the MemTable and tombstones, SSTable format, flushing, failure handling, recovery, and design notes for Phase 6.

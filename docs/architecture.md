@@ -34,10 +34,11 @@ The goal is to build a high-performance distributed key-value storage system in 
                    │ set / get / del
                    ▼
 ┌──────────────────────────────────────┐
-│  Storage Engine (one std::mutex)     │
-│  - Phase 3: WAL (Write-Ahead Log)    │
-│  - Phase 4: Sorted MemTable          │
-│  - Phase 5: SSTables (planned)       │
+│  Storage Engine                      │
+│  - WAL (Write-Ahead Log)             │
+│  - Sorted MemTable                   │
+│  - SSTables, flushed in background   │
+│  - Compaction (planned, Phase 6)     │
 └──────────────────┬───────────────────┘
                    ▼
                Disk Storage
@@ -58,4 +59,5 @@ The server listens on a single port (default: 9000) and automatically detects th
 ### Concurrency & Storage Engine
 - **Connection-Per-Thread:** The main thread accepts connections and tracks worker threads in an internal registry.
 - **Graceful Shutdown:** `Server::stop()` signals client sockets (`SHUT_RDWR`), wakes the accept thread, waits for workers to finish, and joins all threads with zero memory leaks.
-- **Storage Protection:** `StorageEngine` guards its Write-Ahead Log and sorted `MemTable` with a single `std::mutex` (`std::lock_guard`), so the WAL's record order always matches the order the MemTable applied them. See [storage.md](storage.md).
+- **Storage Protection:** `StorageEngine` guards its Write-Ahead Log and active `MemTable` with a single `std::mutex`, so the WAL's record order always matches the order the MemTable applied them. SSTables never change, so they are read without the mutex. See [storage.md](storage.md).
+- **Background Flushing:** When the MemTable is full, a new one takes over and a dedicated thread writes the old one to an SSTable, so clients keep being served in the meantime.

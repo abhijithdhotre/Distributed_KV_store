@@ -138,3 +138,59 @@ Single thread, 2 million random lookups of existing keys, each copying a 64-byte
 3. **With the WAL on (C), there is no difference:** each write's `fdatasync()` dominates.
 4. **Why accept the cost:** sorted keys are what let Phase 5 write the MemTable to disk as a sorted SSTable in one pass, and tombstones keep deletes correct once older data lives on disk. Reducing lock contention (less work under the lock, a writer-preferring reader-writer lock, or a concurrent skip list) belongs to the optimization phase, measured against these numbers.
 5. **Phase 3 WAL baseline:** configuration C also provides Phase 3 numbers with `fdatasync` per write on this machine, which the sections above did not include.
+
+---
+
+## Phase 5: SSTables
+
+### Environment
+Measured on a different machine from the sections above, so compare numbers only within this section.
+- **Machine:** Intel Core Ultra 7 265KF (20 threads), 15 GB RAM; the server and the benchmark client share it
+- **OS / Filesystem:** Linux 6.18 (WSL2), ext4; `fdatasync()` takes about 1.2 ms
+- **Compiler:** GCC 13.3 (CMake `Release`: `-O3 -DNDEBUG`)
+
+### Phase 4 vs Phase 5 Through the Server
+Binary protocol, 80% GET / 20% SET, 64-byte values. All data fits in the MemTable, so this shows whether the new code slows down what Phase 4 could already do. Medians of 5 rounds; within a round the two versions ran back to back, alternating which went first.
+
+| Configuration | Phase 4 (req/s) | Phase 5 (req/s) | Paired change, median |
+|---|---|---|---|
+| **A:** 8 clients, 10k keys, no WAL, 400k requests | 186,577 | 184,521 | −0.6% |
+| **B:** 8 clients, 100k keys, no WAL, 400k requests | 173,976 | 175,473 | +0.8% |
+| **C:** 8 clients, 1k keys, WAL on disk, 8k requests | 4,340 | 4,306 | −0.6% |
+| **D:** 1 client, 10k keys, no WAL, 50k requests | 34,083 | 34,830 | +3.7% (single rounds vary from −23% to +11%) |
+| **E:** 8 clients, 10k keys, WAL on tmpfs, 400k requests | 180,629 | 180,281 | +0.6% |
+
+There is no measurable difference. E keeps the WAL on a RAM disk, where `fdatasync()` is free, to expose the CPU cost of the persistent write path that disk syncs hide in C.
+
+### Storage Engine Without the Network
+`kv_storage_benchmark`, medians of 3 runs. The files were in the OS page cache; a read that has to go to the disk takes longer.
+
+**Lookups:** 1 million keys with 100-byte values in 4 SSTables that all cover the whole key range, plus 100,000 other keys in the MemTable.
+
+| Key is... | 1 thread | 8 threads, total |
+|---|---|---|
+| in the MemTable | 1.1 µs | 0.49 million/s |
+| in an SSTable | 3.2 µs | 2.1 million/s |
+| in neither | 0.2 µs | 1.9 million/s |
+
+**Write latency:** one client, 6,000 writes of 4 KiB values, `fdatasync()` on every write.
+
+| | p50 | p99 | p99.9 | Max |
+|---|---|---|---|---|
+| No flushes | 1.16 ms | 1.91 ms | 2.42 ms | 6.4 ms |
+| A flush every 4 MiB | 1.14 ms | 1.95 ms | 3.04 ms | 11.4 ms |
+
+**Restart** after 3 million overwrites of the same 10,000 keys:
+
+| | On disk | Restart |
+|---|---|---|
+| Phase 4 | 369 MiB | 1,158 ms |
+| Phase 5 | 55 MiB | 102 ms |
+
+Phase 4 keeps getting slower with every write. Phase 5 replays at most about two MemTables (128 MiB) of log.
+
+### Observations
+1. **Missing keys are cheap.** The Bloom filters answer for all four SSTables without reading any of them.
+2. **The checksum dominates a lookup in a cached SSTable.** Computing CRC32 one byte at a time, a lookup took 8.3 µs. Processing eight bytes at a time ("slicing-by-8", same checksums) brought it down to 3.2 µs.
+3. **SSTable lookups scale with threads; MemTable lookups do not.** The former run without the engine's mutex. The latter hold it, and with 8 threads they spend most of their time waiting for each other. This is the clearest target for the optimization phase.
+4. **Flushes run in the background with little effect on writes:** p50 and p99 are unchanged. The slowest writes are those that share the disk with a flush or start a new WAL.

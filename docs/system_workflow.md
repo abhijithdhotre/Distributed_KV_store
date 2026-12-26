@@ -30,7 +30,9 @@ flowchart TD
         Engine["StorageEngine<br/>(Thread-Safe)"]
         Mutex["std::mutex"]
         WAL["Write-Ahead Log<br/>(append + fdatasync, on disk)"]
-        MemTable["MemTable<br/>(sorted map + tombstones, in RAM)"]
+        MemTable["Active MemTable<br/>(sorted map + tombstones, in RAM)"]
+        Flusher["Flush thread"]
+        SSTables["SSTables<br/>(immutable sorted files, on disk)"]
     end
 
     ClientBin -->|TCP Connection| Server
@@ -46,6 +48,9 @@ flowchart TD
     Engine --> Mutex
     Mutex -->|first logs the write| WAL
     Mutex -->|then applies / reads| MemTable
+    MemTable -->|when full, becomes read-only| Flusher
+    Flusher -->|writes| SSTables
+    Engine -->|reads without the mutex| SSTables
 ```
 
 ---
@@ -58,8 +63,8 @@ Before accepting network traffic, the server configures POSIX signal handling an
 flowchart TD
     Start(["main() Launch"]) --> SigPipe["Ignore SIGPIPE globally<br/>(signal(SIGPIPE, SIG_IGN))"]
     SigPipe --> SigMask["Block SIGINT & SIGTERM<br/>(pthread_sigmask)"]
-    SigMask --> ParseArgs["Parse CLI Flags<br/>(--host, --port, --wal / --no-wal)"]
-    ParseArgs --> Recover["Construct StorageEngine<br/>(open WAL, replay records into MemTable)"]
+    SigMask --> ParseArgs["Parse CLI Flags<br/>(--host, --port, --data-dir, --memtable-mb, --no-wal)"]
+    ParseArgs --> Recover["Construct StorageEngine<br/>(lock directory, read manifest, open SSTables,<br/>replay remaining WALs, start flush thread)"]
 
     Recover --> CreateSocket["socket(AF_INET, SOCK_STREAM, 0)"]
     CreateSocket --> ReuseAddr["setsockopt(SO_REUSEADDR)<br/>(Avoids TIME_WAIT port binding conflicts)"]
@@ -142,24 +147,27 @@ sequenceDiagram
         
         alt Command == SET
             Handler->>Storage: set(key, value)
-            Note over Storage: Acquire std::lock_guard(mutex_)
-            Storage->>Storage: wal_->append_set(k, v), then fdatasync
-            Storage->>Storage: memtable_.put(k, v)
+            Note over Storage: Acquire mutex_
+            Storage->>Storage: if the MemTable is full, start a new one and wake the flush thread
+            Storage->>Storage: append_set(k, v) to the WAL, then fdatasync
+            Storage->>Storage: put(k, v) into the MemTable
             Note over Storage: Release mutex_
             Storage-->>Handler: void
             Handler-->>Network: Response{Status::Ok}
         else Command == GET
             Handler->>Storage: get(key)
-            Note over Storage: Acquire std::lock_guard(mutex_)
-            Storage->>Storage: memtable_.get(key) returns Found, Deleted or Absent
+            Note over Storage: Acquire mutex_
+            Storage->>Storage: search the active MemTable: Found, Deleted or Absent
             Note over Storage: Release mutex_
+            Storage->>Storage: if Absent, search the read-only MemTable, then SSTables newest first
             Storage-->>Handler: std::optional<string>
             Handler-->>Network: Response{Status::Ok, value} / {Status::NotFound}
         else Command == DELETE
             Handler->>Storage: del(key)
-            Note over Storage: Acquire std::lock_guard(mutex_)
-            Storage->>Storage: if the key is live, wal_->append_delete(key), then fdatasync
-            Storage->>Storage: memtable_.remove(key) records a tombstone
+            Storage->>Storage: find out whether the key exists (may read SSTables)
+            Note over Storage: Acquire mutex_
+            Storage->>Storage: if it exists, append_delete(key) to the WAL, then fdatasync
+            Storage->>Storage: record a tombstone in the MemTable
             Note over Storage: Release mutex_
             Storage-->>Handler: bool (existed)
             Handler-->>Network: Response{Status::Ok} / {Status::NotFound}
@@ -174,7 +182,7 @@ sequenceDiagram
 
 ## 5. Storage Engine Concurrency & Safety
 
-The storage engine serializes every operation on its Write-Ahead Log and MemTable with a single mutex (details in [storage.md](storage.md)):
+The storage engine serializes every operation on its Write-Ahead Log and active MemTable with a single mutex. SSTables never change, so they are read without it (details in [storage.md](storage.md)):
 
 ```mermaid
 flowchart LR
@@ -184,11 +192,14 @@ flowchart LR
 
     Lock --> SafeAccess["Serialized Access"]
     SafeAccess --> WAL["Write-Ahead Log (writes only)"]
-    SafeAccess --> MemTable["MemTable (sorted map + tombstones)"]
+    SafeAccess --> MemTable["Active MemTable (sorted map + tombstones)"]
+    Worker2 -.->|"if not in memory, without the lock"| SSTables["SSTables (immutable files)"]
+    Flush["Flush thread"] -.->|"writes, without the lock"| SSTables
 ```
 
 ### Concurrency Guarantees:
-- **Mutual Exclusion:** A single `std::mutex` guards all insertions, updates, lookups, and deletions.
+- **Mutual Exclusion:** A single `std::mutex` guards the WAL and the active MemTable.
+- **Immutable Files:** A full MemTable and the SSTables never change, so readers share them without a lock, and slow disk reads do not block other clients.
 - **Race Freedom:** Multiple client worker threads can execute concurrent `GET`, `SET`, and `DELETE` commands simultaneously without race conditions or partial read hazards.
 - **Exception Safety:** Uses RAII (`std::lock_guard`) so the mutex is automatically released even if an unexpected exception occurs.
 - **Consistent Ordering:** The WAL append and the MemTable update happen under the same lock, so the WAL's record order always matches the order the MemTable applied the writes, and recovery rebuilds exactly the state that was being served.
@@ -221,7 +232,8 @@ flowchart TD
         JoinWorkers --> CloseListen["::close(listen_fd_)"]
     end
 
-    CloseListen --> Complete(["Zero Leaks: Clean Exit"])
+    CloseListen --> StopFlush["~StorageEngine(): finish a flush in progress, join the flush thread<br/>(data still in memory stays in the WAL)"]
+    StopFlush --> Complete(["Zero Leaks: Clean Exit"])
 ```
 
 ### Why Socket `SHUT_RDWR` Is Essential:
