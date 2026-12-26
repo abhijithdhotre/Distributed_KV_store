@@ -51,6 +51,9 @@ target_link_libraries(kv_client PRIVATE kvcore)
 add_executable(kv_benchmark apps/benchmark.cpp)
 target_link_libraries(kv_benchmark PRIVATE kvcore)
 
+add_executable(kv_storage_benchmark apps/storage_benchmark.cpp)
+target_link_libraries(kv_storage_benchmark PRIVATE kvcore)
+
 # Tests
 enable_testing()
 add_subdirectory(tests)

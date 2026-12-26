@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -39,6 +40,33 @@ TEST(Crc32Test, StandardTestVectorsAndIncremental) {
     std::uint32_t c1 = compute_crc32(std::string_view("1234"));
     std::uint32_t c2 = compute_crc32(std::string_view("56789"), c1);
     EXPECT_EQ(c2, 0xCBF43926U);
+}
+
+TEST(Crc32Test, MatchesAnotherImplementationAtEveryLengthAndSplit) {
+    std::string data(1000, '\0');
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<char>(i * 31 + 7);
+    }
+    const std::string_view view(data);
+    // From Python's zlib.crc32().
+    EXPECT_EQ(compute_crc32(view), 0x8902161EU);
+    EXPECT_EQ(compute_crc32(view.substr(0, 7)), 0x3E483922U);
+    EXPECT_EQ(compute_crc32(view.substr(0, 8)), 0xA7560428U);
+    EXPECT_EQ(compute_crc32(view.substr(0, 9)), 0xCA12FEFEU);
+    EXPECT_EQ(compute_crc32(view.substr(3, 500)), 0x0423CF4FU);
+
+    // One byte at a time never uses the eight-byte path, so the two check each other.
+    std::uint32_t bytewise = 0;
+    for (std::size_t length = 0; length <= data.size(); ++length) {
+        ASSERT_EQ(compute_crc32(view.substr(0, length)), bytewise) << length;
+        const std::size_t split = length / 3;
+        ASSERT_EQ(compute_crc32(view.substr(split, length - split),
+                                compute_crc32(view.substr(0, split))),
+                  bytewise) << length;
+        if (length < data.size()) {
+            bytewise = compute_crc32(view.substr(length, 1), bytewise);
+        }
+    }
 }
 
 TEST(WalCodecTest, EncodeDecodeRoundTripSetAndDelete) {
