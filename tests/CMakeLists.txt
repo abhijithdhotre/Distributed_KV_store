@@ -27,6 +27,7 @@ add_executable(integration_tests
     integration/test_server.cpp
     integration/test_binary_server.cpp
     integration/test_crash_recovery.cpp
+    integration/test_flush_crash.cpp
 )
 target_include_directories(integration_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(integration_tests PRIVATE kvcore GTest::gtest_main)
