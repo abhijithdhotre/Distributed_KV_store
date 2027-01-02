@@ -353,7 +353,9 @@ TEST(PersistentEngineTest, CompactMergesEverythingIncludingMemory) {
 TEST(PersistentEngineTest, DeletedKeyStaysDeletedWhenOnlyNewerTablesAreMerged) {
     TempDir dir;
     {
-        StorageEngine engine(options_for(dir));
+        StorageOptions options = options_for(dir);
+        options.sync_policy = SyncPolicy::Manual;
+        StorageEngine engine(options);
         for (int i = 0; i < 1000; ++i) {
             engine.set("key" + std::to_string(i), "old");
         }
@@ -505,7 +507,9 @@ TEST(PersistentEngineTest, FullDiskDuringCompactionLosesNothingAndRecoversByItse
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         EXPECT_LE(attempts - before, 6);
         EXPECT_THROW(engine.compact(), std::runtime_error);  // Tries at once.
-        EXPECT_EQ(list_data_files(dir.path()).sstables.size(), 5U);  // No partial output.
+        // No partial output is left behind, though there is one while a retry is running.
+        EXPECT_TRUE(
+            eventually([&] { return list_data_files(dir.path()).sstables.size() == 5U; }));
     }
     EXPECT_TRUE(eventually([&] { return engine.sstable_count() == 1; }));
     EXPECT_EQ(engine.size(), 250U);
@@ -601,7 +605,10 @@ TEST(PersistentEngineTest, FullDiskDuringFlushLosesNothingAndRecoversByItself) {
             EXPECT_EQ(stored, 16);  // Two full MemTables.
             EXPECT_THROW(engine.flush(), std::runtime_error);
             EXPECT_EQ(engine.sstable_count(), 0U);
-            EXPECT_TRUE(list_data_files(dir.path()).sstables.empty());
+            // A partial file exists only while a retry is running. If they were left behind, every
+            // retry would add one.
+            EXPECT_TRUE(
+                eventually([&] { return list_data_files(dir.path()).sstables.empty(); }));
             for (int i = 0; i < stored; ++i) {
                 EXPECT_EQ(engine.get(key(i)), Value("vv"));
             }
