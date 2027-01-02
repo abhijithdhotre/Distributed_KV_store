@@ -16,50 +16,19 @@
 
 #include "storage/bloom_filter.hpp"
 #include "storage/sstable.hpp"
+#include "support/sstable_test_utils.hpp"
 #include "support/storage_test_utils.hpp"
 
 using namespace kv::storage;
+using kv::test::contents_of;
+using kv::test::expect_lookups_match;
+using kv::test::memtable_of;
+using kv::test::Model;
 using kv::test::ScopedFileSizeLimit;
 using kv::test::TempDir;
 using Lookup = MemTable::Lookup;
 
 namespace {
-
-using Model = std::map<std::string, std::optional<std::string>>;  // std::nullopt = tombstone
-
-MemTable memtable_of(const Model& model) {
-    MemTable table;
-    for (const auto& [key, value] : model) {
-        if (value) {
-            table.put(key, *value);
-        } else {
-            table.remove(key);
-        }
-    }
-    return table;
-}
-
-Model contents_of(const SSTable& table) {
-    Model out;
-    table.for_each([&](std::string_view key, std::optional<std::string_view> value) {
-        out.emplace(key, value ? std::optional<std::string>(*value) : std::nullopt);
-    });
-    return out;
-}
-
-// Every key of `model` must be found with its value, or reported as deleted.
-void expect_lookups_match(const SSTable& table, const Model& model) {
-    for (const auto& [key, expected] : model) {
-        std::string value = "unset";
-        const Lookup lookup = table.get(key, &value);
-        if (expected) {
-            ASSERT_EQ(lookup, Lookup::Found) << ::testing::PrintToString(key);
-            ASSERT_EQ(value, *expected) << ::testing::PrintToString(key);
-        } else {
-            ASSERT_EQ(lookup, Lookup::Deleted) << ::testing::PrintToString(key);
-        }
-    }
-}
 
 std::string numbered_key(int i) {
     std::string digits = std::to_string(i);

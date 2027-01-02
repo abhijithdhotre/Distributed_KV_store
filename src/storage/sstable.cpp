@@ -81,8 +81,8 @@ std::optional<Entry> next_entry(Bytes& block) {
 
 SSTableBuilder::SSTableBuilder(const std::filesystem::path& path, std::uint64_t expected_entries)
     : path_(path),
-      fd_(open_file(path, O_CREAT | O_EXCL | O_WRONLY)),
-      filter_(BloomFilter::with_capacity(expected_entries)) {}
+      filter_(BloomFilter::with_capacity(expected_entries)),
+      fd_(open_file(path, O_CREAT | O_EXCL | O_WRONLY)) {}
 
 void SSTableBuilder::add(std::string_view key, std::optional<std::string_view> value) {
     if (entry_count_ > 0 && key <= std::string_view(last_key_)) {

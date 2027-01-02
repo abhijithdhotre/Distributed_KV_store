@@ -8,6 +8,8 @@
 #include <csignal>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -71,6 +73,18 @@ private:
     rlimit old_limit_{};
     void (*old_handler_)(int) = SIG_DFL;
 };
+
+// Flips one bit of the byte at `offset`.
+inline void damage_file(const std::filesystem::path& path, std::uint64_t offset) {
+    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+    file.seekg(static_cast<std::streamoff>(offset));
+    const char byte = static_cast<char>(file.get() ^ 0x01);
+    file.seekp(static_cast<std::streamoff>(offset));
+    file.put(byte);
+    if (!file.good()) {
+        throw std::runtime_error("could not damage " + path.string());
+    }
+}
 
 // Polls until `condition` holds. Returns false if it still does not after ten seconds.
 template <typename Condition>

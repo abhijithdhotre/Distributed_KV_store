@@ -25,6 +25,7 @@
 #include "support/storage_test_utils.hpp"
 
 using namespace kv::storage;
+using kv::test::damage_file;
 using kv::test::eventually;
 using kv::test::ScopedFileSizeLimit;
 using kv::test::TempDir;
@@ -41,16 +42,6 @@ StorageOptions options_for(const TempDir& dir, std::size_t memtable_bytes = kNev
     options.memtable_bytes = memtable_bytes;
     options.flush_retry_delay = std::chrono::milliseconds(5);
     return options;
-}
-
-// Flips one bit of the byte at `offset`.
-void damage_file(const std::filesystem::path& path, std::uint64_t offset) {
-    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
-    file.seekg(static_cast<std::streamoff>(offset));
-    const char byte = static_cast<char>(file.get() ^ 0x01);
-    file.seekp(static_cast<std::streamoff>(offset));
-    file.put(byte);
-    ASSERT_TRUE(file.good());
 }
 
 // Lets a test hold the flush thread at one step for as long as it needs.

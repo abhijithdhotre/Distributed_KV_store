@@ -68,6 +68,7 @@ private:
     void write_with_crc(const std::vector<std::uint8_t>& bytes);
 
     std::filesystem::path path_;
+    BloomFilter filter_;  // Before fd_: if there is no memory for it, no file is left behind.
     UniqueFd fd_;
     std::uint64_t offset_ = 0;
     std::uint64_t synced_offset_ = 0;
@@ -75,7 +76,6 @@ private:
     std::string last_key_;
     std::uint64_t entry_count_ = 0;
     std::vector<BlockHandle> index_;
-    BloomFilter filter_;
 };
 
 // Writes every entry of `table`, tombstones included, to a new SSTable at `path`.
