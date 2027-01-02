@@ -1,17 +1,17 @@
 # Storage Engine
 
-How key-value data is stored, flushed and recovered: the Write-Ahead Log (Phase 3), the sorted
-MemTable (Phase 4), SSTables with background flushing (Phase 5), and what compaction (Phase 6) must
-keep in mind.
+How key-value data is stored, flushed, merged and recovered: the Write-Ahead Log (Phase 3), the sorted
+MemTable (Phase 4), SSTables with background flushing (Phase 5), and their compaction (Phase 6).
 
 Code: `include/storage/` and `src/storage/`.
 
 | File | Contents |
 |---|---|
-| `storage_engine` | Ties everything together: writes, reads, rotation, flush thread, recovery |
+| `storage_engine` | Ties everything together: writes, reads, rotation, background threads, recovery |
 | `memtable` | Sorted in-memory table with tombstones |
 | `wal` | Write-ahead log |
 | `sstable`, `bloom_filter` | Immutable sorted files and their filters |
+| `compaction` | Which SSTables to merge, and merging them |
 | `data_directory` | File names, directory lock, manifest |
 | `file_io` | File reads, writes, `fsync` and atomic replacement |
 
@@ -24,7 +24,7 @@ Code: `include/storage/` and `src/storage/`.
 | **Active MemTable** | RAM | The newest writes |
 | **Read-only MemTable** | RAM | A full MemTable while it is being flushed; usually absent |
 | **WAL**, one per MemTable | Disk | Every write in that MemTable, in order, to rebuild it after a crash |
-| **SSTables** | Disk | Older data: one immutable, sorted file per flushed MemTable |
+| **SSTables** | Disk | Older data: immutable, sorted files, each written from a full MemTable or by merging older ones |
 
 ```text
 data/
@@ -36,7 +36,8 @@ data/
 ```
 
 - WALs and SSTables share one sequence of numbers. A new file always gets a higher number than every
-  existing one.
+  existing one. That doesn't make its *data* newer: a merged SSTable has a high number but old data.
+  Only the manifest knows the order of the SSTables.
 - The dataset can be larger than RAM. Memory holds at most about two MemTables, plus each SSTable's
   index and Bloom filter.
 - With `--no-wal` there is no directory at all: everything stays in one MemTable and is lost on exit.
@@ -142,7 +143,7 @@ values an SSTable is much smaller than the MemTable it came from.
 | Situation | What happens |
 |---|---|
 | Torn or corrupt record in the newest WAL at startup | Replay stops there and truncates the file |
-| Invalid record in an older WAL at startup | The server refuses to start (see [Section 8](#8-recovery)) |
+| Invalid record in an older WAL at startup | The server refuses to start (see [Section 9](#9-recovery)) |
 | An append fails partway (e.g. disk full) | The partial record is truncated away; the client gets an error; later writes are unaffected |
 | That rollback fails, or `fdatasync()` fails | The WAL refuses all further writes until restart (reads still work) |
 
@@ -208,16 +209,96 @@ SSTables existed, replaying it would put old values on top of newer ones.
 | Failure | Response |
 |---|---|
 | Before the manifest's `rename()`, e.g. disk full | Delete the partial SSTable and try again after a second. Reads and writes go on until the second MemTable is full; then writes get an error. Nothing is lost |
-| At or after the `rename()` | Which manifest is on disk is unknown, so keep both the SSTable and the WAL, and stop flushing until a restart. Either manifest works then |
+| At or after the `rename()` | Which manifest is on disk is unknown, so keep both the SSTable and the WAL, and stop flushing and compacting until a restart. Either manifest works then |
 
 ---
 
-## 7. Concurrency
+## 7. Compaction
+
+Every flush adds an SSTable. Without compaction, lookups would have to check more and more files, and
+overwritten values and deleted keys would take up disk space forever. So a second background thread
+merges SSTables: of each key it keeps only the newest entry, writes the result to a new file, and deletes
+the old ones.
+
+```text
+sst-09 (newest):  name = <tombstone>   city = "Pune"
+sst-07:           name = "Sita"        age = 21
+sst-03 (oldest):  name = "Ram"         city = "Delhi"
+
+merge all three  →  sst-10:  age = 21   city = "Pune"
+```
+
+### When a Tombstone Can Go
+**Only if the merge includes the oldest SSTable.** In the example nothing older is left that could hold
+`name`, so the key disappears completely. Merging just sst-09 and sst-07 has to keep the tombstone, or
+`"Ram"` would come back.
+
+### Which Tables to Merge
+Only **neighbours in age**, so that "newest first" keeps its meaning. After every flush and every merge,
+`pick_compaction()` applies two rules:
+
+1. **Space rule:** with at least 4 tables, merge everything once the newer tables together have at least
+   half as many entries as the oldest one, or as many bytes. An entry can make at most one entry of the
+   oldest table obsolete, so this keeps dead data in proportion to live data.
+2. **Count rule:** otherwise, find at least 4 neighbours in which each next older table is at most twice
+   as large as all newer ones in the group together, and merge that group. The tables that are left grow
+   quickly with age, so there are only a few.
+
+Simulated workloads are part of the unit tests (`test_compaction.cpp`):
+
+| Measure | Result |
+|---|---|
+| SSTables | At most 7 after 500 flushes, 13 after 16,000 flushes (about 1 TB with 64 MiB each) |
+| Bytes written to SSTables per byte written by clients | 1 to 7 after 500 flushes; up to 10 after 16,000 |
+| Disk use compared to live data | At most 2.4 times |
+
+Both details matter. Without the space rule, loading and then deleting everything left 241 times the live
+data on disk. With "at most as large" instead of "twice as large", slowly shrinking flushes piled up 8,903
+tables.
+
+### Merging
+`merge_sstables()` reads all inputs in key order at the same time, with one block of each in memory.
+
+- If several inputs have the same key, the newest one's entry wins.
+- If nothing is left, no file is written.
+- The output is synced every 8 MiB. One `fsync()` at the end would write hundreds of megabytes at once
+  and hold up the WAL's `fdatasync()` in the meantime.
+- Checksums are verified as in any other read. A damaged input stops the merge; it is never skipped or
+  deleted.
+
+### Commit
+| Step | If the process dies right after it |
+|---|---|
+| 1. Write the merged SSTable and `fsync()` it, reopen it | It is not in the manifest: a restart deletes it and uses the inputs |
+| 2. Replace the manifest: inputs out, result in | **Committed.** A restart uses the result and deletes the inputs |
+| 3. Publish the new list to readers | Same |
+| 4. Delete the inputs | Done |
+
+- **Flushes go on during a merge** and may add tables. So the result takes the place of its inputs,
+  behind any newer table.
+- **Deleting the inputs is safe** while readers still use them: the kernel keeps a deleted file until the
+  last descriptor is closed.
+
+| Failure | Response |
+|---|---|
+| Before the manifest's `rename()`, e.g. disk full or a damaged input | Delete the partial result, keep the inputs, and try again after 1 s, 2 s, 4 s, ... up to a minute. Reads, writes and flushes go on |
+| At or after the `rename()` | As for a flush: keep all files, and change nothing more until a restart |
+| The server is stopped | Abandon the merge at once and delete the partial result. The next start picks it up again |
+
+`StorageEngine::compact()` merges everything on request and waits for it. `StorageEngine::stats()` reports
+the number and size of SSTables, and how much was written to them.
+
+---
+
+## 8. Concurrency
 
 - One `std::mutex` guards the WAL, the active MemTable and the pointers to everything else.
 - The read-only MemTable and the SSTables never change. A reader copies their `shared_ptr`s under the
   mutex and uses them without it, so **disk reads never block other clients**, and a flush can finish
   while a reader is still using the old MemTable.
+- **The flush and the compaction thread** both replace the manifest and the list of SSTables. A second
+  mutex makes them take turns. It is only held to commit and publish, not while a file is being written,
+  and clients never wait for it. Whoever needs both locks this one first.
 - With `SyncPolicy::EveryWrite`, a write holds the mutex during `fdatasync()`, from tens of microseconds
   to several milliseconds depending on the disk, and concurrent `GET`s wait behind it.
 - **The mutex limits lookups in memory.** With 8 threads, they are slower than lookups in SSTables (see
@@ -227,11 +308,12 @@ SSTables existed, replaying it would put old values on top of newer ones.
 
 ---
 
-## 8. Recovery
+## 9. Recovery
 
 1. Lock the directory. If another server has it, refuse to start.
 2. Read the manifest.
-3. Delete SSTables it does not list and WALs below `log_number`: leftovers of an interrupted flush.
+3. Delete SSTables it does not list and WALs below `log_number`: leftovers of an interrupted flush or
+   compaction.
 4. Open every listed SSTable.
 5. Replay the remaining WALs. The newest one with any records becomes the active MemTable. An older one,
    left by an unfinished flush, becomes the read-only MemTable and is flushed in the background.
@@ -253,38 +335,30 @@ The record format is the same.
 
 ---
 
-## 9. Testing
+## 10. Testing
 
 - Every data structure is checked against a simple reference model with thousands of random operations,
-  including an engine with a tiny MemTable, so that it flushes and restarts constantly.
-- `test_flush_crash.cpp` kills the process with `SIGKILL` at each step of a flush, and kills a server at
-  random moments under load, then checks every acknowledged write.
+  including an engine with a tiny MemTable, so that it flushes, compacts and restarts constantly.
+- `test_flush_crash.cpp` kills the process with `SIGKILL` at each step of a flush and of a compaction, and
+  kills a server at random moments under load. It then checks every acknowledged write, and that no stray
+  files are left.
 - **Not covered:** power cuts. After `SIGKILL` the kernel still writes out everything the process handed
   to it, so these tests check the order of operations, but can't detect a missing `fsync()`.
 
 ---
 
-## 10. Known Limitations (Phase 5)
+## 11. Known Limitations
 
-- **No compaction.** SSTables accumulate, along with overwritten values and tombstones. A lookup may
-  have to check the filter of every file, and each file keeps a descriptor open.
+- **Merging everything needs free disk space for a second copy of the data** until the old files are
+  deleted. If the disk fills up, the merge is undone and retried later, but writes can fail meanwhile.
+- **Nothing slows down writers if compaction can't keep up.** SSTables then accumulate until it catches
+  up, which costs lookup time and disk space but no data.
+- **One merge produces one file**, however large. Merging the oldest table rewrites all of it, even if
+  little has changed.
+- **A damaged SSTable stops every merge that includes it,** so files and dead data accumulate until it is
+  repaired. Merging around it could hide the damage.
 - `size()` reads every SSTable. It is only for tests and diagnostics.
 - A corrupted record in the **middle** of the newest WAL (e.g. bit rot) is handled like a torn tail:
   replay stops there, and the valid records after it are lost.
 - The WAL is replayed into memory as a whole, so the first start after upgrading from a very large
   `kv.wal` needs as much memory as before.
-
----
-
-## 11. Design Notes for Phase 6 (Compaction)
-
-1. **Drop a tombstone only if no older SSTable can hold the key**, i.e. when the merge includes the
-   oldest one that might. Otherwise the deleted value comes back.
-2. **Merge only neighbours in age**, and put the result in their place in the manifest's list. From then
-   on a higher number no longer means newer data: the manifest's order is what counts.
-3. **Commit like a flush:** write the new file, `fsync()`, replace the manifest, publish, and only then
-   delete the inputs. Readers that still use them hold a `shared_ptr` and thus an open descriptor, so
-   deleting the files is safe.
-4. **The manifest has one writer today**, the flush thread. Compaction must take turns with it.
-5. `StorageEngine::del()` relies on the `sstables_` pointer changing whenever the set of SSTables does.
-   Compaction keeps that true, and only causes an extra search.

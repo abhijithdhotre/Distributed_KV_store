@@ -194,3 +194,50 @@ Phase 4 keeps getting slower with every write. Phase 5 replays at most about two
 2. **The checksum dominates a lookup in a cached SSTable.** Computing CRC32 one byte at a time, a lookup took 8.3 µs. Processing eight bytes at a time ("slicing-by-8", same checksums) brought it down to 3.2 µs.
 3. **SSTable lookups scale with threads; MemTable lookups do not.** The former run without the engine's mutex. The latter hold it, and with 8 threads they spend most of their time waiting for each other. This is the clearest target for the optimization phase.
 4. **Flushes run in the background with little effect on writes:** p50 and p99 are unchanged. The slowest writes are those that share the disk with a flush or start a new WAL.
+
+---
+
+## Phase 6: Compaction
+
+Same machine and settings as in Phase 5.
+
+### Phase 5 vs Phase 6 Through the Server
+Binary protocol, 64-byte values. Medians of 5 rounds (D: 12 rounds); within a round the two versions ran back to back, alternating which went first.
+
+| Configuration | Phase 5 (req/s) | Phase 6 (req/s) | Paired change, median |
+|---|---|---|---|
+| **A:** 8 clients, 10k keys, 80% GET, no WAL | 189,734 | 190,467 | +0.2% |
+| **B:** 8 clients, 100k keys, 80% GET, no WAL | 179,649 | 179,344 | −0.2% |
+| **C:** 8 clients, 1k keys, 80% GET, WAL on disk | 4,379 | 4,280 | −1.4% (single rounds vary from −9% to +2%) |
+| **D:** 1 client, 10k keys, 80% GET, no WAL | 38,800 | 39,000 | +0.3% (single rounds vary from −4% to +14%) |
+| **E:** 8 clients, 10k keys, 50% GET, data on tmpfs, 1 MiB MemTable | 166,189 | 167,433 | +0.3% |
+
+There is no measurable difference. In A to D, nothing is ever flushed. In E, flushes and compactions run all the time: at the end, Phase 5 had 18 SSTables and Phase 6 had 3.
+
+### Overwrites and Deletes
+`kv_storage_benchmark`, 3 runs: medians, or the range where the number depends on when the last compaction ran. 3 million random writes with 100-byte values and a 4 MiB MemTable: 80% overwrite one of 200,000 keys, and the rest create and delete 200,000 others, which are all deleted in the end. That leaves 22 MiB of live data.
+
+| | Phase 5 | Phase 6 |
+|---|---|---|
+| SSTables | 171 | 3–4 |
+| On disk | 346 MiB | 33–42 MiB |
+| Time for all writes | 5.2 s | 3.9 s |
+| Lookup of a live key | 3.4 µs | 2.5 µs |
+| Lookup of a deleted key | 4.9 µs | 1.5 µs |
+| Written by flushes | 346 MiB | 346 MiB |
+| Written by compactions | – | 920 MiB |
+
+### Write Latency During Compactions
+One client, 8,000 writes of 4 KiB values, `fdatasync()` on every write. Medians of 3 runs.
+
+| | p50 | p99 | p99.9 | Max |
+|---|---|---|---|---|
+| Phase 5, a flush every 4 MiB | 1.1 ms | 1.9 ms | 2.9 ms | 13.3 ms |
+| Phase 6, a flush every 4 MiB, with compactions | 1.1 ms | 1.8 ms | 2.9 ms | 15.7 ms |
+| Phase 6, while merging 300 MiB over and over | 1.0 ms | 2.9 ms | 4.5 ms | 8.7 ms |
+
+### Observations
+1. **The number of files and the disk use no longer depend on how much was ever written**, only on how much is live.
+2. **Writing did not get slower, although compactions write more.** A `DELETE` has to look its key up first, and with fewer files that is faster. Here, this outweighs the work of the compactions, which run on another core.
+3. **The price is extra disk writes:** every byte flushed was written another 2.7 times by compactions, within the range of the simulated workloads ([storage.md](storage.md#which-tables-to-merge)).
+4. **A large merge slows down only the slowest writes,** which have to share the disk with it. Syncing the merged file every 8 MiB matters here: with a single `fsync()` at the end, the slowest write took 65 and 82 ms (2 runs), compared to 6 to 28 ms (6 runs).

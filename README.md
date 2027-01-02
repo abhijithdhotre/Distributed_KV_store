@@ -4,7 +4,7 @@ A high-performance, crash-resilient key-value storage system written in modern *
 
 ---
 
-## Features (Phases 1–5)
+## Features (Phases 1–6)
 
 ### Phase 1 — Core Engine & Concurrent TCP Server
 - **Multi-Threaded Networking:** Concurrent TCP server with per-connection worker threads, active connection tracking (up to 1,024 concurrent clients), and background worker reaping.
@@ -37,6 +37,12 @@ A high-performance, crash-resilient key-value storage system written in modern *
 - **Crash-Safe Commits:** An atomically replaced, checksummed manifest records which files make up the database. Tests kill the process with `SIGKILL` at every step of a flush and at random moments under load.
 - **No Silent Data Loss:** Every byte of an SSTable is covered by a checksum. Damage is reported as an error, never answered with an older value.
 
+### Phase 6 — Background Compaction
+- **Few Files, Little Waste:** A background thread merges SSTables, keeping only the newest entry of each key. In the simulated workloads, there are at most 13 files even after 16,000 flushes, and they take up at most 2.4 times as much space as the live data.
+- **Deleted Means Deleted:** A tombstone is dropped only once no older file can still hold the key, so old values never come back.
+- **Out of the Way:** Reads, writes and flushes go on during a merge. Stopping the server abandons a running merge instead of waiting for it.
+- **Crash-Safe:** The merged file replaces its inputs in a single atomic step. Tests kill the process with `SIGKILL` at every step of a compaction.
+
 ---
 
 ## Project Structure
@@ -63,22 +69,23 @@ Distributed_KV_store/
 │   │   └── request_handler.hpp     # Protocol-agnostic command dispatcher
 │   └── storage/
 │       ├── bloom_filter.hpp        # Filter that skips SSTables without the key
+│       ├── compaction.hpp          # Chooses which SSTables to merge, and merges them
 │       ├── data_directory.hpp      # File names, directory lock & manifest
 │       ├── file_io.hpp             # File reads, writes, fsync & atomic replacement
 │       ├── memtable.hpp            # Sorted MemTable with tombstones & memory accounting
 │       ├── sstable.hpp             # Immutable sorted file: builder & reader
-│       ├── storage_engine.hpp      # Thread-safe KV engine: WAL, MemTables, SSTables & flushing
+│       ├── storage_engine.hpp      # Thread-safe KV engine: WAL, MemTables, SSTables & background threads
 │       └── wal.hpp                 # Append-only Write-Ahead Log & replay engine
 ├── src/                            # Core library (kvcore) implementations
 ├── tests/
-│   ├── unit/                       # Unit tests (protocols, handler, WAL, MemTable, SSTable, manifest, engine)
+│   ├── unit/                       # Unit tests (protocols, handler, WAL, MemTable, SSTable, compaction, manifest, engine)
 │   ├── integration/                # End-to-end server & SIGKILL crash recovery tests
 │   └── support/                    # Shared test helpers
 ├── scripts/
 │   └── interactive_demo.py         # Visual hex-dump & protocol comparison walkthrough
 └── docs/
     ├── protocols.md                # Binary & Text protocol specifications
-    ├── storage.md                  # WAL, MemTable, SSTables, recovery & Phase 6 design notes
+    ├── storage.md                  # WAL, MemTable, SSTables, compaction & recovery
     └── system_workflow.md          # Architecture & lifecycle sequence diagrams
 ```
 
@@ -171,7 +178,7 @@ Measures throughput (`req/sec`) and latency percentiles (`Average`, `p50`, `p90`
 ```
 
 ### 4. Storage Benchmark (`kv_storage_benchmark`)
-Measures the storage engine without the network: lookups in memory and in SSTables, write latency during flushes, and restart time. The directory must be empty or new:
+Measures the storage engine without the network: lookups in memory and in SSTables, the effect of many overwrites and deletes, write latency during flushes and compactions, and restart time. The directory must be empty or new:
 ```bash
 ./build/release/kv_storage_benchmark /var/tmp/kv_bench
 ```
@@ -187,4 +194,4 @@ python3 scripts/interactive_demo.py
 ## Documentation
 - [**Protocol Architecture & Packet Specification**](docs/protocols.md) — Detailed wire layouts, framing state machines, and socket I/O mechanics.
 - [**System Architecture & End-to-End Workflow**](docs/system_workflow.md) — Threading model, request execution pipeline, and graceful shutdown sequence.
-- [**Storage Engine**](docs/storage.md) — Write and read paths, the MemTable and tombstones, SSTable format, flushing, failure handling, recovery, and design notes for Phase 6.
+- [**Storage Engine**](docs/storage.md) — Write and read paths, the MemTable and tombstones, SSTable format, flushing, compaction, failure handling, and recovery.

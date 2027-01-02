@@ -32,6 +32,7 @@ flowchart TD
         WAL["Write-Ahead Log<br/>(append + fdatasync, on disk)"]
         MemTable["Active MemTable<br/>(sorted map + tombstones, in RAM)"]
         Flusher["Flush thread"]
+        Compactor["Compaction thread"]
         SSTables["SSTables<br/>(immutable sorted files, on disk)"]
     end
 
@@ -50,6 +51,7 @@ flowchart TD
     Mutex -->|then applies / reads| MemTable
     MemTable -->|when full, becomes read-only| Flusher
     Flusher -->|writes| SSTables
+    Compactor <-->|merges several into one| SSTables
     Engine -->|reads without the mutex| SSTables
 ```
 
@@ -64,7 +66,7 @@ flowchart TD
     Start(["main() Launch"]) --> SigPipe["Ignore SIGPIPE globally<br/>(signal(SIGPIPE, SIG_IGN))"]
     SigPipe --> SigMask["Block SIGINT & SIGTERM<br/>(pthread_sigmask)"]
     SigMask --> ParseArgs["Parse CLI Flags<br/>(--host, --port, --data-dir, --memtable-mb, --no-wal)"]
-    ParseArgs --> Recover["Construct StorageEngine<br/>(lock directory, read manifest, open SSTables,<br/>replay remaining WALs, start flush thread)"]
+    ParseArgs --> Recover["Construct StorageEngine<br/>(lock directory, read manifest, open SSTables,<br/>replay remaining WALs, start flush and compaction threads)"]
 
     Recover --> CreateSocket["socket(AF_INET, SOCK_STREAM, 0)"]
     CreateSocket --> ReuseAddr["setsockopt(SO_REUSEADDR)<br/>(Avoids TIME_WAIT port binding conflicts)"]
@@ -195,6 +197,7 @@ flowchart LR
     SafeAccess --> MemTable["Active MemTable (sorted map + tombstones)"]
     Worker2 -.->|"if not in memory, without the lock"| SSTables["SSTables (immutable files)"]
     Flush["Flush thread"] -.->|"writes, without the lock"| SSTables
+    Compact["Compaction thread"] -.->|"merges, without the lock"| SSTables
 ```
 
 ### Concurrency Guarantees:
@@ -203,7 +206,7 @@ flowchart LR
 - **Race Freedom:** Multiple client worker threads can execute concurrent `GET`, `SET`, and `DELETE` commands simultaneously without race conditions or partial read hazards.
 - **Exception Safety:** Uses RAII (`std::lock_guard`) so the mutex is automatically released even if an unexpected exception occurs.
 - **Consistent Ordering:** The WAL append and the MemTable update happen under the same lock, so the WAL's record order always matches the order the MemTable applied the writes, and recovery rebuilds exactly the state that was being served.
-- **Known Limitation:** A write holds the lock while its WAL record is `fdatasync()`ed, so concurrent reads wait behind disk syncs (see [storage.md](storage.md#7-concurrency)).
+- **Known Limitation:** A write holds the lock while its WAL record is `fdatasync()`ed, so concurrent reads wait behind disk syncs (see [storage.md](storage.md#8-concurrency)).
 
 ---
 
@@ -232,8 +235,8 @@ flowchart TD
         JoinWorkers --> CloseListen["::close(listen_fd_)"]
     end
 
-    CloseListen --> StopFlush["~StorageEngine(): finish a flush in progress, join the flush thread<br/>(data still in memory stays in the WAL)"]
-    StopFlush --> Complete(["Zero Leaks: Clean Exit"])
+    CloseListen --> StopStorage["~StorageEngine(): finish a flush in progress, abandon a compaction, join both threads<br/>(data still in memory stays in the WAL)"]
+    StopStorage --> Complete(["Zero Leaks: Clean Exit"])
 ```
 
 ### Why Socket `SHUT_RDWR` Is Essential:

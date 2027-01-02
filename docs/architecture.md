@@ -38,7 +38,7 @@ The goal is to build a high-performance distributed key-value storage system in 
 │  - WAL (Write-Ahead Log)             │
 │  - Sorted MemTable                   │
 │  - SSTables, flushed in background   │
-│  - Compaction (planned, Phase 6)     │
+│  - Compaction of SSTables            │
 └──────────────────┬───────────────────┘
                    ▼
                Disk Storage
@@ -61,3 +61,4 @@ The server listens on a single port (default: 9000) and automatically detects th
 - **Graceful Shutdown:** `Server::stop()` signals client sockets (`SHUT_RDWR`), wakes the accept thread, waits for workers to finish, and joins all threads with zero memory leaks.
 - **Storage Protection:** `StorageEngine` guards its Write-Ahead Log and active `MemTable` with a single `std::mutex`, so the WAL's record order always matches the order the MemTable applied them. SSTables never change, so they are read without the mutex. See [storage.md](storage.md).
 - **Background Flushing:** When the MemTable is full, a new one takes over and a dedicated thread writes the old one to an SSTable, so clients keep being served in the meantime.
+- **Background Compaction:** Another thread merges SSTables, so that lookups only have to check a few files, and overwritten and deleted data does not take up disk space forever.
