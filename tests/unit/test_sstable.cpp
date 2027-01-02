@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "storage/bloom_filter.hpp"
@@ -69,12 +70,12 @@ std::string numbered_key(int i) {
 
 TEST(BloomFilterTest, NeverMissesAKeyAndRarelyReportsOthers) {
     constexpr int kKeys = 10000;
-    std::vector<std::uint64_t> hashes;
+    BloomFilter built = BloomFilter::with_capacity(kKeys);
     for (int i = 0; i < kKeys; ++i) {
-        hashes.push_back(BloomFilter::hash("present" + std::to_string(i)));
+        built.add(BloomFilter::hash("present" + std::to_string(i)));
     }
-    // Rebuild it from its bytes, as a reader does.
-    const BloomFilter filter(BloomFilter::build(hashes).bytes());
+    EXPECT_EQ(built.bytes().size(), kKeys * BloomFilter::kBitsPerKey / 8);
+    const BloomFilter filter(built.bytes());  // Restored from its bytes, as a reader does.
 
     int false_positives = 0;
     for (int i = 0; i < kKeys; ++i) {
@@ -92,7 +93,7 @@ TEST(BloomFilterTest, HashIsPinnedBecauseItIsPartOfTheFileFormat) {
 }
 
 TEST(BloomFilterTest, EmptySetAndEmptyBits) {
-    EXPECT_FALSE(BloomFilter::build({}).may_contain(BloomFilter::hash("a")));
+    EXPECT_FALSE(BloomFilter::with_capacity(0).may_contain(BloomFilter::hash("a")));
     EXPECT_THROW(BloomFilter(std::vector<std::uint8_t>{}), std::invalid_argument);
 }
 
@@ -152,6 +153,33 @@ TEST(SSTableTest, StoresTheLargestKeyAndValue) {
     expect_lookups_match(SSTable(tmp.file("t.sst")), model);
 }
 
+TEST(SSTableTest, IteratorStepsThroughEntriesAndCanBeMoved) {
+    TempDir tmp;
+    write_sstable(tmp.file("t.sst"),
+                  memtable_of({{"a", "1"}, {"b", std::nullopt}, {"c", std::string(9000, 'x')}, {"d", ""}}));
+    const SSTable table(tmp.file("t.sst"));
+
+    SSTable::Iterator first(table);
+    ASSERT_TRUE(first.valid());
+    EXPECT_EQ(first.key(), "a");
+    EXPECT_EQ(first.value(), "1");
+
+    SSTable::Iterator it = std::move(first);  // Keeps its place and its data.
+    EXPECT_EQ(it.key(), "a");
+    EXPECT_EQ(it.value(), "1");
+    it.next();
+    EXPECT_EQ(it.key(), "b");
+    EXPECT_EQ(it.value(), std::nullopt);
+    it.next();
+    EXPECT_EQ(it.key(), "c");
+    EXPECT_EQ(it.value()->size(), 9000U);
+    it.next();
+    EXPECT_EQ(it.key(), "d");
+    EXPECT_EQ(it.value(), "");
+    it.next();
+    EXPECT_FALSE(it.valid());
+}
+
 TEST(SSTableTest, EmptyTable) {
     TempDir tmp;
     write_sstable(tmp.file("t.sst"), MemTable());
@@ -159,17 +187,18 @@ TEST(SSTableTest, EmptyTable) {
     EXPECT_EQ(table.entry_count(), 0U);
     EXPECT_EQ(table.get("a"), Lookup::Absent);
     EXPECT_TRUE(contents_of(table).empty());
+    EXPECT_FALSE(SSTable::Iterator(table).valid());
 }
 
 TEST(SSTableTest, BuilderRejectsUnsortedKeysAndExistingFiles) {
     TempDir tmp;
-    SSTableBuilder builder(tmp.file("t.sst"));
+    SSTableBuilder builder(tmp.file("t.sst"), 2);
     builder.add("b", "1");
     EXPECT_THROW(builder.add("a", "2"), std::logic_error);
     EXPECT_THROW(builder.add("b", "2"), std::logic_error);  // Duplicates would be unreachable.
     builder.add("\x80", "3");                               // Bytes compare as unsigned.
 
-    EXPECT_THROW(SSTableBuilder(tmp.file("t.sst")), std::system_error);
+    EXPECT_THROW(SSTableBuilder(tmp.file("t.sst"), 2), std::system_error);
 }
 
 TEST(SSTableTest, FailedWriteLeavesNoFileBehind) {

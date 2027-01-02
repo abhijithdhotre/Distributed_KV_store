@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <span>
 #include <string_view>
 #include <vector>
 
@@ -23,11 +22,14 @@ public:
     // std::hash, which may differ between compilers, versions and even runs.
     static std::uint64_t hash(std::string_view key) noexcept;
 
-    // Builds a filter for the keys with these hash() values.
-    static BloomFilter build(std::span<const std::uint64_t> key_hashes);
+    // Creates an empty filter with room for `expected_keys` keys. Adding more still works, but
+    // makes wrong "maybe" answers more frequent.
+    static BloomFilter with_capacity(std::uint64_t expected_keys);
 
     // Restores a filter from bytes(). Throws std::invalid_argument if `bits` is empty.
     explicit BloomFilter(std::vector<std::uint8_t> bits);
+
+    void add(std::uint64_t key_hash) noexcept;
 
     // False: the key is definitely not in the set. True: it probably is.
     bool may_contain(std::uint64_t key_hash) const noexcept;

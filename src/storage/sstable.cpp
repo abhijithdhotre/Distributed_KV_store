@@ -79,15 +79,17 @@ std::optional<Entry> next_entry(Bytes& block) {
 // ---------------------------------------------------------------------------------------------
 // SSTableBuilder
 
-SSTableBuilder::SSTableBuilder(const std::filesystem::path& path)
-    : path_(path), fd_(open_file(path, O_CREAT | O_EXCL | O_WRONLY)) {}
+SSTableBuilder::SSTableBuilder(const std::filesystem::path& path, std::uint64_t expected_entries)
+    : path_(path),
+      fd_(open_file(path, O_CREAT | O_EXCL | O_WRONLY)),
+      filter_(BloomFilter::with_capacity(expected_entries)) {}
 
-void SSTableBuilder::add(std::string_view key, const std::optional<std::string>& value) {
+void SSTableBuilder::add(std::string_view key, std::optional<std::string_view> value) {
     if (entry_count_ > 0 && key <= std::string_view(last_key_)) {
         throw std::logic_error("SSTable keys must be added in strictly increasing order");
     }
     constexpr std::size_t kMaxLength = std::numeric_limits<std::uint32_t>::max() / 4;
-    const std::string_view value_bytes = value ? std::string_view(*value) : std::string_view();
+    const std::string_view value_bytes = value.value_or(std::string_view());
     if (key.size() > kMaxLength || value_bytes.size() > kMaxLength) {
         throw std::invalid_argument("SSTable key or value is too large");
     }
@@ -102,7 +104,7 @@ void SSTableBuilder::add(std::string_view key, const std::optional<std::string>&
     ++entry_count_;
     // Tombstones must be in the filter too. If the filter hid them, a read would skip this
     // table and find the deleted value in an older one.
-    key_hashes_.push_back(BloomFilter::hash(key));
+    filter_.add(BloomFilter::hash(key));
 
     if (block_.size() >= kTargetBlockSize) {
         finish_block();
@@ -121,6 +123,10 @@ void SSTableBuilder::write_with_crc(const std::vector<std::uint8_t>& bytes) {
     write_all_at(fd_.get(), bytes, offset_, path_);
     write_all_at(fd_.get(), crc, offset_ + bytes.size(), path_);
     offset_ += bytes.size() + kCrcSize;
+    if (offset_ - synced_offset_ >= kSyncInterval) {
+        sync_file(fd_.get(), path_);
+        synced_offset_ = offset_;
+    }
 }
 
 void SSTableBuilder::finish() {
@@ -129,8 +135,7 @@ void SSTableBuilder::finish() {
     }
 
     const std::uint64_t filter_offset = offset_;
-    const BloomFilter filter = BloomFilter::build(key_hashes_);
-    write_with_crc(filter.bytes());
+    write_with_crc(filter_.bytes());
 
     const std::uint64_t index_offset = offset_;
     std::vector<std::uint8_t> index_bytes;
@@ -144,7 +149,7 @@ void SSTableBuilder::finish() {
 
     std::vector<std::uint8_t> footer;
     append_u64(footer, filter_offset);
-    append_u64(footer, filter.bytes().size());
+    append_u64(footer, filter_.bytes().size());
     append_u64(footer, index_offset);
     append_u64(footer, index_bytes.size());
     append_u64(footer, entry_count_);
@@ -158,7 +163,7 @@ void SSTableBuilder::finish() {
 }
 
 void write_sstable(const std::filesystem::path& path, const MemTable& table) {
-    SSTableBuilder builder(path);
+    SSTableBuilder builder(path, table.entry_count());
     try {
         table.for_each([&](const std::string& key, const std::optional<std::string>& value) {
             builder.add(key, value);
@@ -293,17 +298,32 @@ MemTable::Lookup SSTable::get(std::string_view key, std::uint64_t key_hash,
 }
 
 void SSTable::for_each(const EntryFn& fn) const {
-    for (const BlockHandle& block : index_) {
-        const std::vector<std::uint8_t> bytes = read_verified(block.offset, block.size);
-        Bytes rest(bytes);
-        while (!rest.empty()) {
-            const std::optional<Entry> entry = next_entry(rest);
-            if (!entry) {
-                throw_corrupt("invalid entry");
-            }
-            fn(entry->key, entry->value);
-        }
+    for (Iterator it(*this); it.valid(); it.next()) {
+        fn(it.key(), it.value());
     }
+}
+
+SSTable::Iterator::Iterator(const SSTable& table) : table_(&table) {
+    next();
+}
+
+void SSTable::Iterator::next() {
+    if (rest_.empty()) {
+        if (next_block_ == table_->index_.size()) {
+            valid_ = false;
+            return;
+        }
+        const BlockHandle& block = table_->index_[next_block_++];
+        block_ = table_->read_verified(block.offset, block.size);
+        rest_ = block_;
+    }
+    const std::optional<Entry> entry = next_entry(rest_);
+    if (!entry) {
+        table_->throw_corrupt("invalid entry");
+    }
+    key_ = entry->key;
+    value_ = entry->value;
+    valid_ = true;
 }
 
 void SSTable::throw_corrupt(const std::string& what) const {

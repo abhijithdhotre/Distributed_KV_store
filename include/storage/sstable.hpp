@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,7 +17,8 @@
 namespace kv {
 namespace storage {
 
-// SSTable: an immutable file of entries sorted by key, written from one full MemTable.
+// SSTable: an immutable file of entries sorted by key, written from one full MemTable or by
+// merging older SSTables.
 //
 //   [data block]...  [Bloom filter]  [index]  [footer]
 //
@@ -33,6 +35,8 @@ namespace storage {
 // Sizes exclude the CRC32. Keys are ordered by unsigned byte value, exactly like the MemTable.
 inline constexpr std::size_t kTargetBlockSize = 4 * 1024;
 inline constexpr std::size_t kSSTableFooterSize = 56;
+// While writing, sync this often. One huge fsync() at the end would hold up the WAL's.
+inline constexpr std::uint64_t kSyncInterval = 8 * 1024 * 1024;
 inline constexpr std::uint32_t kSSTableVersion = 1;
 inline constexpr std::uint64_t kSSTableMagic = 0x4B565353'5441424CULL;  // "KVSSTABL"
 
@@ -46,15 +50,18 @@ struct BlockHandle {
 // If anything throws, the file is incomplete and the caller should delete it.
 class SSTableBuilder {
 public:
-    // Creates the file. Throws std::system_error if it already exists.
-    explicit SSTableBuilder(const std::filesystem::path& path);
+    // Creates the file. Throws std::system_error if it already exists. `expected_entries`
+    // determines the size of the Bloom filter and should not be exceeded.
+    SSTableBuilder(const std::filesystem::path& path, std::uint64_t expected_entries);
 
     // Adds an entry; std::nullopt is a tombstone. Throws std::logic_error unless `key` is
     // greater than every key added before.
-    void add(std::string_view key, const std::optional<std::string>& value);
+    void add(std::string_view key, std::optional<std::string_view> value);
 
     // Writes the remaining parts and syncs the file and its directory.
     void finish();
+
+    std::uint64_t entry_count() const noexcept { return entry_count_; }
 
 private:
     void finish_block();
@@ -63,11 +70,12 @@ private:
     std::filesystem::path path_;
     UniqueFd fd_;
     std::uint64_t offset_ = 0;
+    std::uint64_t synced_offset_ = 0;
     std::vector<std::uint8_t> block_;
     std::string last_key_;
     std::uint64_t entry_count_ = 0;
     std::vector<BlockHandle> index_;
-    std::vector<std::uint64_t> key_hashes_;
+    BloomFilter filter_;
 };
 
 // Writes every entry of `table`, tombstones included, to a new SSTable at `path`.
@@ -93,6 +101,34 @@ public:
     // As above, for a caller that looks one key up in many tables and hashes it only once.
     MemTable::Lookup get(std::string_view key, std::uint64_t key_hash,
                          std::string* value_out) const;
+
+    // Steps through the entries in key order, holding one block in memory. Throws like get().
+    // The table must outlive it.
+    class Iterator {
+    public:
+        explicit Iterator(const SSTable& table);  // At the first entry.
+
+        Iterator(Iterator&&) = default;
+        Iterator& operator=(Iterator&&) = default;
+        Iterator(const Iterator&) = delete;  // key() and value() point into block_.
+        Iterator& operator=(const Iterator&) = delete;
+
+        bool valid() const noexcept { return valid_; }  // False once past the last entry.
+        void next();                                    // Requires valid().
+
+        // Require valid(); the results are only usable until next().
+        std::string_view key() const noexcept { return key_; }
+        std::optional<std::string_view> value() const noexcept { return value_; }
+
+    private:
+        const SSTable* table_;
+        std::size_t next_block_ = 0;
+        std::vector<std::uint8_t> block_;
+        std::span<const std::uint8_t> rest_;  // The part of block_ after the current entry.
+        bool valid_ = false;
+        std::string_view key_;
+        std::optional<std::string_view> value_;  // std::nullopt = tombstone.
+    };
 
     // Calls fn for every entry in key order; the value is std::nullopt for a tombstone.
     // The arguments are only valid during the call.

@@ -36,17 +36,17 @@ std::uint64_t BloomFilter::hash(std::string_view key) noexcept {
     return h;
 }
 
-BloomFilter BloomFilter::build(std::span<const std::uint64_t> key_hashes) {
+BloomFilter BloomFilter::with_capacity(std::uint64_t expected_keys) {
     // A very small filter would have a high false-positive rate, hence the minimum of 64 bits.
-    const std::size_t bytes = std::max<std::size_t>((key_hashes.size() * kBitsPerKey + 7) / 8, 8);
-    std::vector<std::uint8_t> bits(bytes);
-    for (std::uint64_t key_hash : key_hashes) {
-        for (int i = 0; i < kProbes; ++i) {
-            const std::uint64_t bit = probe_bit(key_hash, i, bytes * 8);
-            bits[bit / 8] |= static_cast<std::uint8_t>(1U << (bit % 8));
-        }
+    const std::uint64_t bytes = std::max<std::uint64_t>((expected_keys * kBitsPerKey + 7) / 8, 8);
+    return BloomFilter(std::vector<std::uint8_t>(static_cast<std::size_t>(bytes)));
+}
+
+void BloomFilter::add(std::uint64_t key_hash) noexcept {
+    for (int i = 0; i < kProbes; ++i) {
+        const std::uint64_t bit = probe_bit(key_hash, i, bits_.size() * 8);
+        bits_[bit / 8] |= static_cast<std::uint8_t>(1U << (bit % 8));
     }
-    return BloomFilter(std::move(bits));
 }
 
 BloomFilter::BloomFilter(std::vector<std::uint8_t> bits) : bits_(std::move(bits)) {
