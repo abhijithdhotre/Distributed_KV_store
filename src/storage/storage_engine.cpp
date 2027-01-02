@@ -690,11 +690,9 @@ void StorageEngine::compact_tables(const SSTables& inputs, bool includes_oldest)
     report_step(options_.on_compaction_step, CompactionStep::TableWritten);
 
     try {
-        SSTables output;  // One table, or none if all entries were deleted ones.
-        std::vector<std::uint64_t> output_number;
+        std::shared_ptr<const SSTable> output;  // Null if all entries were deleted ones.
         if (has_output) {
-            output.push_back(std::make_shared<const SSTable>(path));  // Also verifies it.
-            output_number.push_back(number);
+            output = std::make_shared<const SSTable>(path);  // Also verifies it.
         }
 
         std::lock_guard<std::mutex> manifest_lock(manifest_mutex_);
@@ -702,13 +700,15 @@ void StorageEngine::compact_tables(const SSTables& inputs, bool includes_oldest)
         const auto position =
             std::find(sstables_->begin(), sstables_->end(), inputs.front()) - sstables_->begin();
         const auto replace_inputs = [&](auto& list, const auto& replacement) {
-            const auto first = list.begin() + position;
-            const auto after =
-                list.erase(first, first + static_cast<std::ptrdiff_t>(inputs.size()));
-            list.insert(after, replacement.begin(), replacement.end());
+            auto first = list.begin() + position;
+            const auto end = first + static_cast<std::ptrdiff_t>(inputs.size());
+            if (output) {
+                *first++ = replacement;
+            }
+            list.erase(first, end);
         };
         Manifest manifest = manifest_;
-        replace_inputs(manifest.sstables, output_number);
+        replace_inputs(manifest.sstables, number);
         auto tables = std::make_shared<SSTables>(*sstables_);
         replace_inputs(*tables, output);
         commit(std::move(manifest));
@@ -717,9 +717,7 @@ void StorageEngine::compact_tables(const SSTables& inputs, bool includes_oldest)
 
         std::lock_guard<std::mutex> lock(mutex_);
         sstables_ = std::move(tables);  // `inputs` keeps the old tables alive for now.
-        for (const auto& table : output) {
-            bytes_compacted_ += table->file_bytes();
-        }
+        bytes_compacted_ += output ? output->file_bytes() : 0;
     } catch (const ReplaceOutcomeUnknown&) {
         throw;  // The manifest on disk may list either the inputs or the output. Keep both.
     } catch (...) {
