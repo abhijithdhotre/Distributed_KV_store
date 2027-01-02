@@ -15,9 +15,11 @@ namespace storage {
 //   LOCK            held by the running server
 //   MANIFEST        which SSTables are valid, and which WALs are still needed
 //   wal-000007.log  one write-ahead log per MemTable
-//   sst-000005.sst  one SSTable per flushed MemTable
+//   sst-000005.sst  one SSTable per flushed MemTable, or the result of merging several
 //
-// WALs and SSTables share one sequence of numbers, so a higher number is always newer.
+// WALs and SSTables share one sequence of numbers, so no number is ever used twice. Among WALs,
+// a higher number is newer. Among SSTables it need not be: a merged one has a high number but
+// old data. Only the manifest knows their order.
 std::filesystem::path wal_path(const std::filesystem::path& dir, std::uint64_t number);
 std::filesystem::path sstable_path(const std::filesystem::path& dir, std::uint64_t number);
 
@@ -41,8 +43,8 @@ private:
 };
 
 // The durable list of what the database consists of. Files it does not mention are leftovers
-// of an interrupted flush. Replacing the manifest is what commits a flush: before that a
-// restart uses the WAL, after it the SSTable.
+// of an interrupted flush or compaction. Replacing the manifest is what commits either one:
+// before that a restart uses the WAL or the unmerged SSTables, after it the new SSTable.
 struct Manifest {
     // WALs with a smaller number are fully contained in the SSTables below.
     std::uint64_t log_number = 0;

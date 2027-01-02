@@ -10,8 +10,6 @@
 #include <unordered_set>
 #include <utility>
 
-#include "storage/file_io.hpp"
-
 namespace kv {
 namespace storage {
 
@@ -19,6 +17,8 @@ namespace {
 
 // The single WAL that versions before SSTables kept in the same default directory.
 constexpr const char* kLegacyWalName = "kv.wal";
+
+constexpr std::chrono::milliseconds kMaxCompactionRetryDelay = std::chrono::minutes(1);
 
 // Applies the MemTable change for a record the WAL already holds. This step must not fail:
 // the client would be told the write failed, yet the record would come back on the next
@@ -44,6 +44,26 @@ void replay_into(Wal& wal, MemTable& table, InvalidTail tail) {
         tail);
 }
 
+template <typename Step>
+void report_step(const std::function<void(Step)>& callback, Step step) {
+    if (callback) {
+        callback(step);
+    }
+}
+
+// Logs the outcome of a background task, but only when it changes: a lasting problem is
+// reported once, not on every retry.
+void log_outcome(const char* task, const std::string& error, std::string& last_error) {
+    if (error != last_error) {
+        std::cerr << task << (error.empty() ? " succeeded again" : " failed: " + error) << "\n";
+        last_error = error;
+    }
+}
+
+std::string describe(const ReplaceOutcomeUnknown& e) {
+    return std::string(e.what()) + "; restart the server to recover";
+}
+
 }  // namespace
 
 StorageEngine::StorageEngine(StorageOptions options) : options_(std::move(options)) {
@@ -56,18 +76,30 @@ StorageEngine::StorageEngine(StorageOptions options) : options_(std::move(option
     }
     recover();
     flush_thread_ = std::thread(&StorageEngine::flush_loop, this);
+    try {
+        compaction_thread_ = std::thread(&StorageEngine::compaction_loop, this);
+    } catch (...) {
+        stop_threads();  // The destructor won't run.
+        throw;
+    }
 }
 
 StorageEngine::~StorageEngine() {
-    if (!flush_thread_.joinable()) {
-        return;
-    }
+    stop_threads();
+}
+
+void StorageEngine::stop_threads() noexcept {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = true;
     }
     flush_requested_.notify_all();
-    flush_thread_.join();
+    compaction_requested_.notify_all();
+    for (std::thread* thread : {&flush_thread_, &compaction_thread_}) {
+        if (thread->joinable()) {
+            thread->join();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -78,7 +110,8 @@ void StorageEngine::recover() {
     directory_lock_.emplace(options_.data_dir);
     load_or_create_manifest();
 
-    // Files the manifest does not account for are leftovers of an interrupted flush.
+    // Files the manifest does not account for are leftovers of an interrupted flush or
+    // compaction.
     const DataFiles files = list_data_files(options_.data_dir);
     for (std::uint64_t number : files.sstables) {
         if (std::find(manifest_.sstables.begin(), manifest_.sstables.end(), number) ==
@@ -86,7 +119,7 @@ void StorageEngine::recover() {
             std::filesystem::remove(sstable_path(options_.data_dir, number));
         }
     }
-    delete_obsolete_wals();
+    delete_wals_before(manifest_.log_number);
 
     // Never reuse a number, not even that of a file just deleted.
     std::uint64_t highest = manifest_.log_number;
@@ -315,6 +348,21 @@ void StorageEngine::flush() {
     }
 }
 
+void StorageEngine::compact() {
+    if (!is_persistent()) {
+        return;
+    }
+    flush();
+    std::unique_lock<std::mutex> lock(mutex_);
+    const std::uint64_t request = ++full_requested_;
+    compaction_requested_.notify_one();
+    compaction_finished_.wait(
+        lock, [&] { return full_succeeded_ >= request || full_failed_ >= request; });
+    if (full_succeeded_ < request) {
+        throw std::runtime_error("The SSTables cannot be merged: " + compaction_error_);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Reads
 
@@ -405,9 +453,39 @@ std::size_t StorageEngine::size() const {
     return live;
 }
 
-std::size_t StorageEngine::sstable_count() const {
+StorageStats StorageEngine::stats() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return sstables_->size();
+    StorageStats stats;
+    stats.sstables = sstables_->size();
+    for (const auto& table : *sstables_) {
+        stats.sstable_bytes += table->file_bytes();
+    }
+    stats.bytes_flushed = bytes_flushed_;
+    stats.bytes_compacted = bytes_compacted_;
+    return stats;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Changing the set of SSTables
+
+// After a failed attempt whose outcome is unknown, the manifest on disk may not be the one this
+// engine believes in. Going on could delete files that a restart needs, so nothing may change
+// until a restart has found out.
+void StorageEngine::require_known_manifest() const {
+    if (manifest_failure_) {
+        throw *manifest_failure_;
+    }
+}
+
+void StorageEngine::commit(Manifest manifest) {
+    require_known_manifest();
+    try {
+        commit_manifest(options_.data_dir, manifest);
+    } catch (const ReplaceOutcomeUnknown& e) {
+        manifest_failure_ = e;
+        throw;
+    }
+    manifest_ = std::move(manifest);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -428,10 +506,8 @@ void StorageEngine::flush_loop() {
         bool can_retry = true;
         try {
             flush_generation(*generation);
-            delete_obsolete_wals();
-            report_step(FlushStep::WalDeleted);
         } catch (const ReplaceOutcomeUnknown& e) {
-            error = std::string(e.what()) + "; restart the server to recover";
+            error = describe(e);
             can_retry = false;
         } catch (const std::exception& e) {
             error = e.what();
@@ -439,21 +515,15 @@ void StorageEngine::flush_loop() {
         // Usually the last reference. Freeing a full MemTable takes a while, so do it before
         // taking the mutex again.
         generation.reset();
-
-        if (error != last_error) {  // Report a lasting problem once, not on every retry.
-            std::cerr << (error.empty() ? "MemTable flush succeeded again"
-                                        : "MemTable flush failed: " + error)
-                      << "\n";
-            last_error = error;
-        }
+        log_outcome("MemTable flush", error, last_error);
 
         lock.lock();
         if (!error.empty()) {
             flush_error_ = error;
             flush_finished_.notify_all();
-            const auto stopping = [this] { return stopping_; };
+            const auto stopping = [this] { return stopping_.load(); };
             if (can_retry) {
-                flush_requested_.wait_for(lock, options_.flush_retry_delay, stopping);
+                flush_requested_.wait_for(lock, options_.retry_delay, stopping);
             } else {
                 flush_requested_.wait(lock, stopping);
             }
@@ -461,30 +531,40 @@ void StorageEngine::flush_loop() {
     }
 }
 
-// Writes `generation` to an SSTable and makes it part of the database. If this throws
-// anything but ReplaceOutcomeUnknown, nothing has changed and it can be tried again.
+// Writes `generation` to an SSTable, makes it part of the database and deletes its WAL. If this
+// throws anything but ReplaceOutcomeUnknown, nothing has changed and it can be tried again.
 void StorageEngine::flush_generation(const Generation& generation) {
-    report_step(FlushStep::Started);
+    report_step(options_.on_flush_step, FlushStep::Started);
 
     std::uint64_t number = 0;
-    Manifest manifest = manifest_;
+    std::uint64_t log_number = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         number = next_number_++;
-        manifest.log_number = active_->number;
+        log_number = active_->number;
     }
-    manifest.sstables.insert(manifest.sstables.begin(), number);
-
     const std::filesystem::path path = sstable_path(options_.data_dir, number);
     write_sstable(path, generation.table);
-    report_step(FlushStep::TableWritten);
+    report_step(options_.on_flush_step, FlushStep::TableWritten);
 
-    auto tables = std::make_shared<SSTables>();
     try {
-        tables->push_back(std::make_shared<const SSTable>(path));  // Also verifies it.
-        // Only this thread replaces sstables_, so reading it here needs no lock.
-        tables->insert(tables->end(), sstables_->begin(), sstables_->end());
-        commit_manifest(options_.data_dir, manifest);
+        const auto table = std::make_shared<const SSTable>(path);  // Also verifies it.
+
+        std::lock_guard<std::mutex> manifest_lock(manifest_mutex_);
+        Manifest manifest = manifest_;
+        manifest.log_number = log_number;
+        manifest.sstables.insert(manifest.sstables.begin(), number);
+        auto tables = std::make_shared<SSTables>(*sstables_);
+        tables->insert(tables->begin(), table);
+        commit(std::move(manifest));
+        // Committed: nothing below can fail.
+        report_step(options_.on_flush_step, FlushStep::ManifestCommitted);
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        sstables_ = std::move(tables);
+        flushing_ = nullptr;  // The caller still holds a reference, so nothing is freed here.
+        flush_error_.clear();
+        bytes_flushed_ += table->file_bytes();
     } catch (const ReplaceOutcomeUnknown&) {
         // The manifest on disk may or may not list the new SSTable. Keep both it and the WAL,
         // so that a restart works either way.
@@ -493,24 +573,17 @@ void StorageEngine::flush_generation(const Generation& generation) {
         ::unlink(path.c_str());
         throw;
     }
-
-    // Committed: nothing below can fail.
-    manifest_ = std::move(manifest);
-    report_step(FlushStep::ManifestCommitted);
-
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        sstables_ = std::move(tables);
-        flushing_ = nullptr;  // The caller still holds a reference, so nothing is freed here.
-        flush_error_.clear();
-    }
     flush_finished_.notify_all();
+    compaction_requested_.notify_one();
+
+    delete_wals_before(log_number);
+    report_step(options_.on_flush_step, FlushStep::WalDeleted);
 }
 
-void StorageEngine::delete_obsolete_wals() noexcept {
+void StorageEngine::delete_wals_before(std::uint64_t log_number) noexcept {
     try {
         for (std::uint64_t number : list_data_files(options_.data_dir).wals) {
-            if (number < manifest_.log_number) {
+            if (number < log_number) {
                 std::filesystem::remove(wal_path(options_.data_dir, number));
             }
         }
@@ -520,10 +593,149 @@ void StorageEngine::delete_obsolete_wals() noexcept {
     }
 }
 
-void StorageEngine::report_step(FlushStep step) const {
-    if (options_.on_flush_step) {
-        options_.on_flush_step(step);
+// ---------------------------------------------------------------------------------------------
+// Compaction thread
+
+bool StorageEngine::full_compaction_pending() const {
+    return full_requested_ > std::max(full_succeeded_, full_failed_);
+}
+
+std::optional<CompactionRange> StorageEngine::choose_compaction() const {
+    if (full_compaction_pending()) {
+        return CompactionRange{0, sstables_->size()};
     }
+    std::vector<TableSize> sizes;
+    for (const auto& table : *sstables_) {
+        sizes.push_back(TableSize{table->entry_count(), table->file_bytes()});
+    }
+    return pick_compaction(sizes);
+}
+
+void StorageEngine::compaction_loop() {
+    std::string last_error;
+    std::chrono::milliseconds delay = options_.retry_delay;
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (true) {
+        std::optional<CompactionRange> range;
+        compaction_requested_.wait(lock, [&] {
+            range = choose_compaction();
+            return stopping_ || range;
+        });
+        if (stopping_) {
+            return;
+        }
+        const std::uint64_t request = full_requested_;
+        const bool is_full = range->count == sstables_->size();
+        const bool includes_oldest = range->first + range->count == sstables_->size();
+        const auto first = sstables_->begin() + static_cast<std::ptrdiff_t>(range->first);
+        SSTables inputs(first, first + static_cast<std::ptrdiff_t>(range->count));
+        lock.unlock();
+
+        std::string error;
+        bool can_retry = true;
+        try {
+            if (!inputs.empty()) {
+                compact_tables(inputs, includes_oldest);
+            }
+        } catch (const CompactionCancelled&) {
+            return;  // stopping_ is set.
+        } catch (const ReplaceOutcomeUnknown& e) {
+            error = describe(e);
+            can_retry = false;
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        inputs.clear();  // Closes the deleted files, unless a reader still uses them.
+        log_outcome("SSTable compaction", error, last_error);
+
+        lock.lock();
+        if (is_full) {
+            (error.empty() ? full_succeeded_ : full_failed_) = request;
+        }
+        if (error.empty()) {
+            delay = options_.retry_delay;
+        } else {
+            compaction_error_ = error;
+        }
+        compaction_finished_.notify_all();
+        if (!error.empty()) {
+            const auto interrupted = [this] { return stopping_ || full_compaction_pending(); };
+            if (can_retry) {
+                compaction_requested_.wait_for(lock, delay, interrupted);
+                delay = std::min(delay * 2, kMaxCompactionRetryDelay);
+            } else {
+                compaction_requested_.wait(lock, interrupted);
+            }
+        }
+    }
+}
+
+// Merges `inputs`, which must be consecutive in sstables_, and puts the result in their place.
+// If this throws anything but ReplaceOutcomeUnknown, nothing has changed.
+void StorageEngine::compact_tables(const SSTables& inputs, bool includes_oldest) {
+    {
+        std::lock_guard<std::mutex> manifest_lock(manifest_mutex_);
+        require_known_manifest();  // Otherwise a long merge would be for nothing.
+    }
+    report_step(options_.on_compaction_step, CompactionStep::Started);
+
+    std::uint64_t number = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        number = next_number_++;
+    }
+    // `includes_oldest` stays true during the merge: flushes only add tables that are newer.
+    const std::filesystem::path path = sstable_path(options_.data_dir, number);
+    const bool has_output = merge_sstables(inputs, includes_oldest, path, stopping_) > 0;
+    report_step(options_.on_compaction_step, CompactionStep::TableWritten);
+
+    try {
+        SSTables output;  // One table, or none if all entries were deleted ones.
+        std::vector<std::uint64_t> output_number;
+        if (has_output) {
+            output.push_back(std::make_shared<const SSTable>(path));  // Also verifies it.
+            output_number.push_back(number);
+        }
+
+        std::lock_guard<std::mutex> manifest_lock(manifest_mutex_);
+        // Flushes may have added tables in front of the inputs since the merge started.
+        const auto position =
+            std::find(sstables_->begin(), sstables_->end(), inputs.front()) - sstables_->begin();
+        const auto replace_inputs = [&](auto& list, const auto& replacement) {
+            const auto first = list.begin() + position;
+            const auto after =
+                list.erase(first, first + static_cast<std::ptrdiff_t>(inputs.size()));
+            list.insert(after, replacement.begin(), replacement.end());
+        };
+        Manifest manifest = manifest_;
+        replace_inputs(manifest.sstables, output_number);
+        auto tables = std::make_shared<SSTables>(*sstables_);
+        replace_inputs(*tables, output);
+        commit(std::move(manifest));
+        // Committed: nothing below can fail.
+        report_step(options_.on_compaction_step, CompactionStep::ManifestCommitted);
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        sstables_ = std::move(tables);  // `inputs` keeps the old tables alive for now.
+        for (const auto& table : output) {
+            bytes_compacted_ += table->file_bytes();
+        }
+    } catch (const ReplaceOutcomeUnknown&) {
+        throw;  // The manifest on disk may list either the inputs or the output. Keep both.
+    } catch (...) {
+        ::unlink(path.c_str());
+        throw;
+    }
+
+    for (const auto& input : inputs) {
+        // Readers that are still using it can go on: the file exists until they close it.
+        if (::unlink(input->path().c_str()) != 0) {
+            // Harmless: recovery tries again to delete it.
+            std::cerr << "Could not delete a merged SSTable: "
+                      << std::system_category().message(errno) << "\n";
+        }
+    }
+    report_step(options_.on_compaction_step, CompactionStep::InputsDeleted);
 }
 
 }  // namespace storage
