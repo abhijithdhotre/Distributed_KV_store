@@ -1,4 +1,5 @@
-// Kills processes with SIGKILL while they write and flush, then checks what a restart finds.
+// Kills processes with SIGKILL while they write, flush and compact, then checks what a restart
+// finds.
 //
 // Limit of these tests: the kernel survives, and with it everything already handed to write().
 // They prove that the order of operations is right, not that every needed fsync() is there.
@@ -16,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <map>
 #include <optional>
 #include <random>
@@ -124,56 +126,96 @@ std::map<std::string, std::string> contents_of(const StorageEngine& engine) {
 
 }  // namespace
 
+namespace {
+
+// Returns a callback that kills the process at `kill_at` the `occurrence`-th time it is reached.
+template <typename Step>
+std::function<void(Step)> kill_at_step(Step kill_at, int occurrence) {
+    return [=, reached = 0](Step step) mutable {
+        if (step == kill_at && ++reached == occurrence) {
+            ::kill(::getpid(), SIGKILL);
+        }
+    };
+}
+
+// Lets a child process carry out operation(0), operation(1), ... with `options` until its
+// callback kills it, then checks that a restart finds all of them and cleans up.
+void expect_nothing_lost_when_killed(StorageOptions options) {
+    TempDir dir;
+    options.data_dir = dir.path();
+    options.memtable_bytes = 1500;  // About ten entries.
+
+    Pipe acknowledged;
+    const pid_t child = run_in_child([&] {
+        StorageEngine engine(options);
+        for (int i = 0;; ++i) {
+            const Operation op = operation(i);
+            if (op.value) {
+                engine.set(op.key, *op.value);
+            } else {
+                engine.del(op.key);
+            }
+            send_value(acknowledged.write_end.get(), i);
+        }
+    });
+    ASSERT_GT(child, 0);
+    acknowledged.write_end.reset();
+    int completed = 0;
+    for (int i = 0; receive_value(acknowledged.read_end.get(), i);) {
+        completed = i + 1;
+    }
+    expect_killed(child);
+    ASSERT_GT(completed, 0);
+
+    options.on_flush_step = {};
+    options.on_compaction_step = {};
+    std::map<std::string, std::string> contents;
+    {
+        // The operation in progress may or may not have reached the WAL.
+        StorageEngine recovered(options);
+        contents = contents_of(recovered);
+        EXPECT_TRUE(contents == model_after(completed) || contents == model_after(completed + 1))
+            << "after " << completed << " operations";
+        EXPECT_EQ(recovered.size(), contents.size());
+        recovered.flush();
+        EXPECT_EQ(contents_of(recovered), contents);
+        recovered.compact();
+        EXPECT_EQ(contents_of(recovered), contents);
+        EXPECT_EQ(recovered.size(), contents.size());
+    }
+    // Whatever the crash left behind is gone: only what the manifest lists is still there.
+    const DataFiles files = list_data_files(dir.path());
+    EXPECT_EQ(files.sstables, load_manifest(dir.path()).value().sstables);
+    EXPECT_LE(files.sstables.size(), 1U);
+    EXPECT_EQ(files.wals.size(), 1U);
+    EXPECT_EQ(contents_of(StorageEngine(options)), contents);
+}
+
+}  // namespace
+
 TEST(FlushCrashTest, NothingIsLostWhenKilledAtAnyStepOfAFlush) {
     for (const FlushStep kill_at : {FlushStep::Started, FlushStep::TableWritten,
                                     FlushStep::ManifestCommitted, FlushStep::WalDeleted}) {
-        for (const int kill_in_flush : {1, 2, 5}) {
+        for (const int occurrence : {1, 2, 5}) {
             SCOPED_TRACE("step " + std::to_string(static_cast<int>(kill_at)) + " of flush " +
-                         std::to_string(kill_in_flush));
-            TempDir dir;
+                         std::to_string(occurrence));
             StorageOptions options;
-            options.data_dir = dir.path();
-            options.memtable_bytes = 1500;  // About ten entries.
+            options.on_flush_step = kill_at_step(kill_at, occurrence);
+            expect_nothing_lost_when_killed(options);
+        }
+    }
+}
 
-            Pipe acknowledged;
-            const pid_t child = run_in_child([&] {
-                int flushes = 0;
-                StorageOptions child_options = options;
-                child_options.on_flush_step = [&](FlushStep step) {
-                    flushes += step == FlushStep::Started;
-                    if (step == kill_at && flushes == kill_in_flush) {
-                        ::kill(::getpid(), SIGKILL);
-                    }
-                };
-                StorageEngine engine(child_options);
-                for (int i = 0;; ++i) {
-                    const Operation op = operation(i);
-                    if (op.value) {
-                        engine.set(op.key, *op.value);
-                    } else {
-                        engine.del(op.key);
-                    }
-                    send_value(acknowledged.write_end.get(), i);
-                }
-            });
-            ASSERT_GT(child, 0);
-            acknowledged.write_end.reset();
-            int completed = 0;
-            for (int i = 0; receive_value(acknowledged.read_end.get(), i);) {
-                completed = i + 1;
-            }
-            expect_killed(child);
-            ASSERT_GT(completed, 0);
-
-            // The operation in progress may or may not have reached the WAL.
-            StorageEngine recovered(options);
-            const auto contents = contents_of(recovered);
-            EXPECT_TRUE(contents == model_after(completed) ||
-                        contents == model_after(completed + 1))
-                << "after " << completed << " operations";
-            EXPECT_EQ(recovered.size(), contents.size());
-            recovered.flush();
-            EXPECT_EQ(contents_of(recovered), contents);
+TEST(FlushCrashTest, NothingIsLostWhenKilledAtAnyStepOfACompaction) {
+    for (const CompactionStep kill_at :
+         {CompactionStep::Started, CompactionStep::TableWritten, CompactionStep::ManifestCommitted,
+          CompactionStep::InputsDeleted}) {
+        for (const int occurrence : {1, 2, 5}) {
+            SCOPED_TRACE("step " + std::to_string(static_cast<int>(kill_at)) + " of compaction " +
+                         std::to_string(occurrence));
+            StorageOptions options;
+            options.on_compaction_step = kill_at_step(kill_at, occurrence);
+            expect_nothing_lost_when_killed(options);
         }
     }
 }
@@ -195,7 +237,7 @@ TEST(FlushCrashTest, ServerKilledUnderLoadKeepsEveryAcknowledgedWrite) {
     ServerConfig config;
     config.port = 0;
     config.storage.data_dir = dir.path();
-    config.storage.memtable_bytes = 1000;  // Tiny, so that flushes happen constantly.
+    config.storage.memtable_bytes = 1000;  // Tiny, so that flushes and compactions never stop.
 
     std::mt19937 rng(20261226);
     std::uint64_t highest_sstable = 0;
@@ -270,6 +312,7 @@ TEST(FlushCrashTest, ServerKilledUnderLoadKeepsEveryAcknowledgedWrite) {
             }
         }
         EXPECT_EQ(recovered.size(), live);
+        EXPECT_LT(recovered.sstable_count(), 15U) << "compactions did not keep up";
         for (std::uint64_t number : list_data_files(dir.path()).sstables) {
             highest_sstable = std::max(highest_sstable, number);
         }
